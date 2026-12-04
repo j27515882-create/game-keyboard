@@ -1,0 +1,1110 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Write source files
+        run: |
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'__EOF__'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "GameOverlayKeyboard"
+          include(":app")
+          __EOF__
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'__EOF__'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          __EOF__
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'__EOF__'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          __EOF__
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'__EOF__'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.gamekeys.overlay"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.gamekeys.overlay"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "2.0"
+              }
+              buildTypes {
+                  release { isMinifyEnabled = false }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+
+              <application
+                  android:label="게임 오버레이 키보드"
+                  android:icon="@android:drawable/ic_menu_edit"
+                  android:theme="@android:style/Theme.DeviceDefault"
+                  android:supportsRtl="true">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".OverlayService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Floating game keyboard overlay" />
+                  </service>
+
+                  <service
+                      android:name=".GameKeyIme"
+                      android:label="게임 오버레이 키보드"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_INPUT_METHOD">
+                      <intent-filter>
+                          <action android:name="android.view.InputMethod" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.view.im"
+                          android:resource="@xml/method" />
+                  </service>
+              </application>
+          </manifest>
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/res/xml/method.xml')"
+          cat > 'app/src/main/res/xml/method.xml' <<'__EOF__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <input-method xmlns:android="http://schemas.android.com/apk/res/android"
+              android:settingsActivity="com.gamekeys.overlay.MainActivity"
+              android:isDefault="false" />
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/DirectionView.kt')"
+          cat > 'app/src/main/java/com/gamekeys/overlay/DirectionView.kt' <<'__EOF__'
+          package com.gamekeys.overlay
+
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.RectF
+          import android.view.HapticFeedbackConstants
+          import android.view.MotionEvent
+          import android.view.View
+          import kotlin.math.atan2
+          import kotlin.math.hypot
+
+          /**
+           * 방향키(십자 D-패드)와 조이스틱을 한 뷰에서 그린다.
+           * 두 모드 모두 8방향(대각선 포함)을 판별해서 위/아래/왼/오 비트마스크로 알려준다.
+           */
+          @SuppressLint("ViewConstructor")
+          class DirectionView(
+              ctx: Context,
+              var joystick: Boolean,
+              private val onChange: (Int) -> Unit
+          ) : View(ctx) {
+
+              companion object {
+                  const val UP = 1
+                  const val DOWN = 2
+                  const val LEFT = 4
+                  const val RIGHT = 8
+                  private val SECTORS = intArrayOf(
+                      RIGHT, UP or RIGHT, UP, UP or LEFT, LEFT, DOWN or LEFT, DOWN, DOWN or RIGHT
+                  )
+              }
+
+              private var mask = 0
+              private var knobX = 0f
+              private var knobY = 0f
+
+              private val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x99202020.toInt() }
+              private val activePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xCC3D7BFF.toInt() }
+              private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = 0xAAFFFFFF.toInt(); style = Paint.Style.STROKE; strokeWidth = 3f
+              }
+              private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xEEFFFFFF.toInt() }
+              private val knobPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xDDDDDDDD.toInt() }
+
+              fun setMode(joy: Boolean) {
+                  joystick = joy
+                  reset()
+              }
+
+              fun reset() {
+                  knobX = 0f; knobY = 0f
+                  if (mask != 0) { mask = 0; onChange(0) }
+                  invalidate()
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val w = width.toFloat()
+                  val c = w / 2f
+                  val r = w / 2f - 3f
+                  val a = w / 3f
+                  val arrow = a * 0.28f
+
+                  if (joystick) {
+                      canvas.drawCircle(c, c, r, basePaint)
+                      canvas.drawCircle(c, c, r, strokePaint)
+                      drawArrow(canvas, c, a * 0.45f, arrow, UP)
+                      drawArrow(canvas, c, w - a * 0.45f, arrow, DOWN)
+                      drawArrow(canvas, a * 0.45f, c, arrow, LEFT)
+                      drawArrow(canvas, w - a * 0.45f, c, arrow, RIGHT)
+                      val kr = r * 0.38f
+                      canvas.drawCircle(c + knobX, c + knobY, kr, if (mask != 0) activePaint else knobPaint)
+                      canvas.drawCircle(c + knobX, c + knobY, kr, strokePaint)
+                  } else {
+                      val cr = a * 0.2f
+                      fun arm(rect: RectF, bit: Int) {
+                          canvas.drawRoundRect(rect, cr, cr, if ((mask and bit) != 0) activePaint else basePaint)
+                          canvas.drawRoundRect(rect, cr, cr, strokePaint)
+                      }
+                      arm(RectF(a, 2f, 2 * a, a + 4), UP)
+                      arm(RectF(a, 2 * a - 4, 2 * a, w - 2), DOWN)
+                      arm(RectF(2f, a, a + 4, 2 * a), LEFT)
+                      arm(RectF(2 * a - 4, a, w - 2, 2 * a), RIGHT)
+                      canvas.drawRect(a + 3, a + 3, 2 * a - 3, 2 * a - 3, basePaint)
+                      drawArrow(canvas, c, a / 2, arrow, UP)
+                      drawArrow(canvas, c, w - a / 2, arrow, DOWN)
+                      drawArrow(canvas, a / 2, c, arrow, LEFT)
+                      drawArrow(canvas, w - a / 2, c, arrow, RIGHT)
+                  }
+              }
+
+              private fun drawArrow(canvas: Canvas, cx: Float, cy: Float, s: Float, dir: Int) {
+                  val p = Path()
+                  when (dir) {
+                      UP -> { p.moveTo(cx, cy - s); p.lineTo(cx - s, cy + s * 0.6f); p.lineTo(cx + s, cy + s * 0.6f) }
+                      DOWN -> { p.moveTo(cx, cy + s); p.lineTo(cx - s, cy - s * 0.6f); p.lineTo(cx + s, cy - s * 0.6f) }
+                      LEFT -> { p.moveTo(cx - s, cy); p.lineTo(cx + s * 0.6f, cy - s); p.lineTo(cx + s * 0.6f, cy + s) }
+                      RIGHT -> { p.moveTo(cx + s, cy); p.lineTo(cx - s * 0.6f, cy - s); p.lineTo(cx - s * 0.6f, cy + s) }
+                  }
+                  p.close()
+                  canvas.drawPath(p, arrowPaint)
+              }
+
+              @SuppressLint("ClickableViewAccessibility")
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                          val c = width / 2f
+                          val dx = e.x - c
+                          val dy = e.y - c
+                          val d = hypot(dx, dy)
+                          val maxKnob = c * 0.62f
+                          if (d > maxKnob) { knobX = dx * maxKnob / d; knobY = dy * maxKnob / d }
+                          else { knobX = dx; knobY = dy }
+
+                          val dead = if (joystick) 0.25f else 0.18f
+                          val m = if (d < c * dead) 0 else {
+                              var deg = Math.toDegrees(atan2(-dy, dx).toDouble())
+                              deg = (deg + 360 + 22.5) % 360
+                              SECTORS[(deg / 45).toInt().coerceIn(0, 7)]
+                          }
+                          if (m != mask) {
+                              mask = m
+                              if (m != 0) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                              onChange(m)
+                          }
+                          invalidate()
+                      }
+                      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> reset()
+                  }
+                  return true
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/GameKeyIme.kt')"
+          cat > 'app/src/main/java/com/gamekeys/overlay/GameKeyIme.kt' <<'__EOF__'
+          package com.gamekeys.overlay
+
+          import android.content.ComponentName
+          import android.content.Context
+          import android.inputmethodservice.InputMethodService
+          import android.provider.Settings
+          import android.view.View
+          import android.view.inputmethod.InputMethodManager
+
+          /**
+           * 화면에 자판을 띄우지 않는 "보이지 않는 키보드".
+           * 이 키보드가 선택되어 있으면 오버레이 버튼의 키 입력이 지금 화면의 게임으로 전달된다.
+           */
+          class GameKeyIme : InputMethodService() {
+
+              override fun onCreate() {
+                  super.onCreate()
+                  KeyInjector.ime = this
+              }
+
+              override fun onDestroy() {
+                  KeyInjector.releaseAll()
+                  if (KeyInjector.ime === this) KeyInjector.ime = null
+                  super.onDestroy()
+              }
+
+              // 자판 화면은 띄우지 않는다
+              override fun onEvaluateInputViewShown(): Boolean = false
+              override fun onEvaluateFullscreenMode(): Boolean = false
+              override fun onCreateInputView(): View = View(this)
+
+              companion object {
+                  fun id(ctx: Context): String = ComponentName(ctx, GameKeyIme::class.java).flattenToShortString()
+
+                  fun isEnabled(ctx: Context): Boolean {
+                      val imm = ctx.getSystemService(InputMethodManager::class.java)
+                      return imm.enabledInputMethodList.any { it.id == id(ctx) }
+                  }
+
+                  fun isSelected(ctx: Context): Boolean =
+                      Settings.Secure.getString(ctx.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) == id(ctx)
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/KeyButton.kt')"
+          cat > 'app/src/main/java/com/gamekeys/overlay/KeyButton.kt' <<'__EOF__'
+          package com.gamekeys.overlay
+
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.HapticFeedbackConstants
+          import android.view.MotionEvent
+          import android.widget.TextView
+
+          /**
+           * latch=false : 누르는 동안만 키를 누르고 있는 일반 버튼
+           * latch=true  : 한 번 탭하면 지정 키들을 계속 누른 상태(ON), 다시 탭하면 뗌(OFF) — "원키(넘버락)"
+           */
+          @SuppressLint("ViewConstructor", "AppCompatCustomView")
+          class KeyButton(
+              ctx: Context,
+              private val title: String,
+              private val keys: IntArray,
+              private val latch: Boolean,
+              sizePx: Int
+          ) : TextView(ctx) {
+
+              var isOn = false
+                  private set
+              private val corner = sizePx * 0.28f
+
+              init {
+                  gravity = Gravity.CENTER
+                  setTextColor(Color.WHITE)
+                  setTextSize(TypedValue.COMPLEX_UNIT_PX, sizePx * 0.17f)
+                  setLineSpacing(0f, 0.95f)
+                  paint.isFakeBoldText = true
+                  updateLook(false)
+              }
+
+              private fun updateLook(active: Boolean) {
+                  background = GradientDrawable().apply {
+                      cornerRadius = corner
+                      setColor(if (active) 0xCC3D7BFF.toInt() else 0x99202020.toInt())
+                      setStroke(3, if (latch && isOn) 0xFFFFD54F.toInt() else 0xAAFFFFFF.toInt())
+                  }
+                  text = if (latch) "$title\n${if (isOn) "ON" else "OFF"}"
+                  else "$title\n${KeyList.join(keys)}"
+              }
+
+              @SuppressLint("ClickableViewAccessibility")
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> {
+                          performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                          if (latch) setLatched(!isOn)
+                          else { keys.forEach { KeyInjector.press(it) }; updateLook(true) }
+                      }
+                      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (!latch) {
+                          keys.forEach { KeyInjector.release(it) }; updateLook(false)
+                      }
+                  }
+                  return true
+              }
+
+              fun setLatched(on: Boolean) {
+                  if (on == isOn) return
+                  isOn = on
+                  if (on) keys.forEach { KeyInjector.press(it) } else keys.forEach { KeyInjector.release(it) }
+                  updateLook(on)
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/KeyInjector.kt')"
+          cat > 'app/src/main/java/com/gamekeys/overlay/KeyInjector.kt' <<'__EOF__'
+          package com.gamekeys.overlay
+
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.view.InputDevice
+          import android.view.KeyCharacterMap
+          import android.view.KeyEvent
+
+          /**
+           * 이 앱의 키보드(입력기, GameKeyIme)를 통해 지금 화면의 게임으로 키 이벤트를 보낸다.
+           * 같은 키를 여러 버튼이 동시에 누르고 있을 수 있으므로 참조 카운트로 관리한다.
+           */
+          object KeyInjector {
+              private val main = Handler(Looper.getMainLooper())
+              private val counts = HashMap<Int, Int>()
+              private val downTimes = HashMap<Int, Long>()
+
+              /** 입력기가 살아 있으면 연결된다 (GameKeyIme.onCreate/onDestroy 에서 설정) */
+              @Volatile var ime: GameKeyIme? = null
+
+              val isReady: Boolean get() = ime != null
+
+              fun press(code: Int) = main.post {
+                  val c = counts[code] ?: 0
+                  counts[code] = c + 1
+                  if (c == 0) send(code, true)
+              }
+
+              fun release(code: Int) = main.post {
+                  val c = counts[code] ?: 0
+                  if (c <= 0) return@post
+                  if (c == 1) {
+                      counts.remove(code)
+                      send(code, false)
+                  } else counts[code] = c - 1
+              }
+
+              fun releaseAll() = main.post {
+                  for (k in counts.keys.toList()) send(k, false)
+                  counts.clear()
+              }
+
+              private fun send(code: Int, down: Boolean) {
+                  val ic = ime?.currentInputConnection ?: return
+                  val now = SystemClock.uptimeMillis()
+                  val downTime = if (down) now.also { downTimes[code] = it } else (downTimes.remove(code) ?: now)
+                  val ev = KeyEvent(
+                      downTime, now,
+                      if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP,
+                      code, 0, metaFor(code),
+                      KeyCharacterMap.VIRTUAL_KEYBOARD, 0,
+                      KeyEvent.FLAG_SOFT_KEYBOARD or KeyEvent.FLAG_KEEP_TOUCH_MODE,
+                      InputDevice.SOURCE_KEYBOARD
+                  )
+                  try {
+                      ic.sendKeyEvent(ev)
+                  } catch (_: Throwable) {
+                  }
+              }
+
+              /** 현재 눌려 있는 수정키(Shift/Ctrl/Alt)를 메타 상태로 함께 보낸다. */
+              private fun metaFor(code: Int): Int {
+                  var m = 0
+                  if (counts.containsKey(KeyEvent.KEYCODE_SHIFT_LEFT) && code != KeyEvent.KEYCODE_SHIFT_LEFT)
+                      m = m or KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+                  if (counts.containsKey(KeyEvent.KEYCODE_CTRL_LEFT) && code != KeyEvent.KEYCODE_CTRL_LEFT)
+                      m = m or KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+                  if (counts.containsKey(KeyEvent.KEYCODE_ALT_LEFT) && code != KeyEvent.KEYCODE_ALT_LEFT)
+                      m = m or KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON
+                  return m
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/KeyList.kt')"
+          cat > 'app/src/main/java/com/gamekeys/overlay/KeyList.kt' <<'__EOF__'
+          package com.gamekeys.overlay
+
+          import android.view.KeyEvent
+
+          /** 설정 화면에서 고를 수 있는 키 목록 */
+          object KeyList {
+              val codes: IntArray by lazy {
+                  val l = ArrayList<Int>()
+                  l += listOf(
+                      KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
+                      KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+                      KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_TAB, KeyEvent.KEYCODE_ENTER,
+                      KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_CTRL_LEFT,
+                      KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_NUM_LOCK, KeyEvent.KEYCODE_DEL,
+                      KeyEvent.KEYCODE_FORWARD_DEL, KeyEvent.KEYCODE_INSERT, KeyEvent.KEYCODE_MOVE_HOME,
+                      KeyEvent.KEYCODE_MOVE_END, KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_PAGE_DOWN
+                  )
+                  for (c in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) l += c
+                  for (c in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) l += c
+                  for (c in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12) l += c
+                  for (c in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9) l += c
+                  l += listOf(
+                      KeyEvent.KEYCODE_NUMPAD_ADD, KeyEvent.KEYCODE_NUMPAD_SUBTRACT,
+                      KeyEvent.KEYCODE_NUMPAD_MULTIPLY, KeyEvent.KEYCODE_NUMPAD_DIVIDE,
+                      KeyEvent.KEYCODE_NUMPAD_DOT, KeyEvent.KEYCODE_NUMPAD_ENTER,
+                      KeyEvent.KEYCODE_GRAVE, KeyEvent.KEYCODE_MINUS, KeyEvent.KEYCODE_EQUALS,
+                      KeyEvent.KEYCODE_LEFT_BRACKET, KeyEvent.KEYCODE_RIGHT_BRACKET,
+                      KeyEvent.KEYCODE_SEMICOLON, KeyEvent.KEYCODE_APOSTROPHE,
+                      KeyEvent.KEYCODE_COMMA, KeyEvent.KEYCODE_PERIOD, KeyEvent.KEYCODE_SLASH,
+                      KeyEvent.KEYCODE_BACKSLASH
+                  )
+                  l.toIntArray()
+              }
+
+              val labels: Array<String> get() = codes.map { label(it) }.toTypedArray()
+
+              fun label(code: Int): String = when (code) {
+                  KeyEvent.KEYCODE_DPAD_UP -> "↑"
+                  KeyEvent.KEYCODE_DPAD_DOWN -> "↓"
+                  KeyEvent.KEYCODE_DPAD_LEFT -> "←"
+                  KeyEvent.KEYCODE_DPAD_RIGHT -> "→"
+                  KeyEvent.KEYCODE_SPACE -> "Space"
+                  KeyEvent.KEYCODE_TAB -> "Tab"
+                  KeyEvent.KEYCODE_ENTER -> "Enter"
+                  KeyEvent.KEYCODE_ESCAPE -> "Esc"
+                  KeyEvent.KEYCODE_SHIFT_LEFT -> "Shift"
+                  KeyEvent.KEYCODE_CTRL_LEFT -> "Ctrl"
+                  KeyEvent.KEYCODE_ALT_LEFT -> "Alt"
+                  KeyEvent.KEYCODE_NUM_LOCK -> "NumLock"
+                  KeyEvent.KEYCODE_DEL -> "Backspace"
+                  KeyEvent.KEYCODE_FORWARD_DEL -> "Delete"
+                  else -> KeyEvent.keyCodeToString(code)
+                      .removePrefix("KEYCODE_")
+                      .replace("NUMPAD_", "Num")
+              }
+
+              fun join(codes: IntArray): String =
+                  if (codes.isEmpty()) "(없음)" else codes.joinToString("+") { label(it) }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/MainActivity.kt')"
+          cat > 'app/src/main/java/com/gamekeys/overlay/MainActivity.kt' <<'__EOF__'
+          package com.gamekeys.overlay
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.util.TypedValue
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
+          import android.view.inputmethod.InputMethodManager
+
+          class MainActivity : Activity() {
+
+              private lateinit var prefs: Prefs
+              private lateinit var col: LinearLayout
+              private lateinit var status: TextView
+              private lateinit var startBtn: Button
+              private lateinit var modeBtn: Button
+              private lateinit var dirBtn: Button
+              private lateinit var latchBtn: Button
+              private lateinit var pickupBtn: Button
+              private lateinit var tabBtn: Button
+              private lateinit var spaceBtn: Button
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  prefs = Prefs(this)
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 10)
+                  }
+                  buildUi()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              override fun onWindowFocusChanged(hasFocus: Boolean) {
+                  super.onWindowFocusChanged(hasFocus)
+                  if (hasFocus) refresh() // 키보드 선택 창이 닫힌 뒤 상태 갱신
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun buildUi() {
+                  col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(18), dp(18), dp(18), dp(40))
+                  }
+                  setContentView(ScrollView(this).apply { addView(col) })
+
+                  title("게임 오버레이 키보드", 22f)
+                  status = text("")
+
+                  section("1. 처음 한 번만 설정")
+                  button("① 다른 앱 위에 표시 권한 허용") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
+                  button("② 키보드 목록에서 '게임 오버레이 키보드' 켜기") {
+                      startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+                  }
+                  button("③ 지금 쓰는 키보드로 선택") {
+                      getSystemService(InputMethodManager::class.java).showInputMethodPicker()
+                  }
+
+                  section("2. 방향 입력")
+                  modeBtn = button("") {
+                      prefs.joystick = !prefs.joystick; refresh(); restartIfRunning()
+                  }
+                  dirBtn = button("") { pickDirectionKeys() }
+
+                  section("3. 버튼 키 지정")
+                  latchBtn = button("") {
+                      pickMulti("원키를 켰을 때 계속 누르고 있을 키 (여러 개 선택)", prefs.latchKeys) {
+                          prefs.latchKeys = it; refresh(); restartIfRunning()
+                      }
+                  }
+                  pickupBtn = button("") { pickOne("줍기 버튼 키") { prefs.pickupKey = it; refresh(); restartIfRunning() } }
+                  tabBtn = button("") { pickOne("탭 버튼 키") { prefs.tabKey = it; refresh(); restartIfRunning() } }
+                  spaceBtn = button("") { pickOne("스페이스 버튼 키") { prefs.spaceKey = it; refresh(); restartIfRunning() } }
+
+                  section("4. 모양")
+                  slider("크기", 60, 160, (prefs.scale * 100).toInt()) { prefs.scale = it / 100f }
+                  slider("불투명도", 20, 100, (prefs.opacity * 100).toInt()) { prefs.opacity = it / 100f }
+                  button("버튼 위치 초기화") { prefs.resetPositions(); restartIfRunning() }
+
+                  section("5. 실행")
+                  startBtn = button("") {
+                      if (OverlayService.running) stopService(Intent(this, OverlayService::class.java))
+                      else startOverlay()
+                      col.postDelayed({ refresh() }, 300)
+                  }
+
+                  text(
+                      "\n사용법\n" +
+                          "• 각 창 위쪽 '⠿ 이동'을 끌어서 위치를 옮깁니다.\n" +
+                          "• 방향키 창의 ✚/◎ 버튼으로 방향키 ↔ 조이스틱을 바로 바꿉니다.\n" +
+                          "• '—' 버튼으로 창을 접고 '□'로 다시 펼칩니다.\n" +
+                          "• 채팅할 때는 버튼 창의 ⌨를 눌러 평소 키보드로 바꾸고, 게임으로 돌아오면 다시 '게임 오버레이 키보드'로 바꾸세요.\n" +
+                          "• 원키는 한 번 누르면 지정한 키들을 계속 누른 상태(ON), 다시 누르면 뗍니다(OFF).\n" +
+                          "• 끄려면 알림의 '종료'를 누르세요."
+                  )
+              }
+
+              private fun refresh() {
+                  val overlayOk = Settings.canDrawOverlays(this)
+                  val kb = when {
+                      !GameKeyIme.isEnabled(this) -> "❌ 꺼져 있음 (②번 필요)"
+                      !GameKeyIme.isSelected(this) -> "⚠️ 켜졌지만 선택 안 됨 (③번 필요)"
+                      else -> "✅ 사용 중"
+                  }
+                  status.text = "다른 앱 위에 표시: ${if (overlayOk) "✅ 허용됨" else "❌ 필요 (①번)"}\n게임 키보드: $kb"
+
+                  modeBtn.text = "방향 방식: ${if (prefs.joystick) "조이스틱 ◎" else "방향키 ✚"}  (눌러서 전환)"
+                  val d = prefs.dirKeys
+                  dirBtn.text = "방향에 보낼 키: ↑${KeyList.label(d[0])} ↓${KeyList.label(d[1])} ←${KeyList.label(d[2])} →${KeyList.label(d[3])}"
+                  latchBtn.text = "원키(넘버락) 유지 키: ${KeyList.join(prefs.latchKeys)}"
+                  pickupBtn.text = "줍기 키: ${KeyList.label(prefs.pickupKey)}"
+                  tabBtn.text = "탭 버튼 키: ${KeyList.label(prefs.tabKey)}"
+                  spaceBtn.text = "스페이스 버튼 키: ${KeyList.label(prefs.spaceKey)}"
+                  startBtn.text = if (OverlayService.running) "■ 오버레이 끄기" else "▶ 오버레이 켜기"
+              }
+
+              private fun startOverlay() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "먼저 '다른 앱 위에 표시' 권한을 허용해 주세요", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  startForegroundService(Intent(this, OverlayService::class.java))
+              }
+
+              private fun restartIfRunning() {
+                  if (!OverlayService.running) return
+                  stopService(Intent(this, OverlayService::class.java))
+                  col.postDelayed({ startOverlay(); col.postDelayed({ refresh() }, 300) }, 250)
+              }
+
+              private fun pickDirectionKeys() {
+                  val presets = arrayOf("화살표 키 (↑↓←→)", "WASD", "숫자패드 (8 2 4 6)", "직접 지정…")
+                  AlertDialog.Builder(this).setTitle("방향에 보낼 키")
+                      .setItems(presets) { _, i ->
+                          when (i) {
+                              0 -> save(Prefs.ARROWS)
+                              1 -> save(Prefs.WASD)
+                              2 -> save(Prefs.NUMPAD)
+                              else -> pickOne("위(↑) 키") { u ->
+                                  pickOne("아래(↓) 키") { dn ->
+                                      pickOne("왼쪽(←) 키") { l ->
+                                          pickOne("오른쪽(→) 키") { r -> save(intArrayOf(u, dn, l, r)) }
+                                      }
+                                  }
+                              }
+                          }
+                      }.show()
+              }
+
+              private fun save(keys: IntArray) {
+                  prefs.dirKeys = keys; refresh(); restartIfRunning()
+              }
+
+              private fun pickOne(titleText: String, cb: (Int) -> Unit) {
+                  AlertDialog.Builder(this).setTitle(titleText)
+                      .setItems(KeyList.labels) { _, i -> cb(KeyList.codes[i]) }
+                      .setNegativeButton("취소", null)
+                      .show()
+              }
+
+              private fun pickMulti(titleText: String, current: IntArray, cb: (IntArray) -> Unit) {
+                  val codes = KeyList.codes
+                  val checked = BooleanArray(codes.size) { current.contains(codes[it]) }
+                  AlertDialog.Builder(this).setTitle(titleText)
+                      .setMultiChoiceItems(KeyList.labels, checked) { _, i, v -> checked[i] = v }
+                      .setPositiveButton("확인") { _, _ ->
+                          cb(codes.filterIndexed { i, _ -> checked[i] }.toIntArray())
+                      }
+                      .setNeutralButton("모두 해제") { _, _ -> cb(intArrayOf()) }
+                      .setNegativeButton("취소", null)
+                      .show()
+              }
+
+              // ───────── 간단한 UI 헬퍼 ─────────
+
+              private fun title(t: String, size: Float) = TextView(this).apply {
+                  text = t; setTextSize(TypedValue.COMPLEX_UNIT_SP, size); paint.isFakeBoldText = true
+                  col.addView(this)
+              }
+
+              private fun section(t: String) = TextView(this).apply {
+                  text = t; setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f); paint.isFakeBoldText = true
+                  setPadding(0, dp(22), 0, dp(6))
+                  col.addView(this)
+              }
+
+              private fun text(t: String) = TextView(this).apply {
+                  text = t; setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                  setPadding(0, dp(6), 0, 0)
+                  col.addView(this)
+              }
+
+              private fun button(t: String, onClick: () -> Unit) = Button(this).apply {
+                  text = t; isAllCaps = false
+                  setOnClickListener { onClick() }
+                  col.addView(this, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+              }
+
+              private fun slider(label: String, min: Int, max: Int, value: Int, onSet: (Int) -> Unit) {
+                  val tv = text("$label: $value%")
+                  val sb = SeekBar(this).apply {
+                      this.max = max - min
+                      progress = (value - min).coerceIn(0, max - min)
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                              tv.text = "$label: ${p + min}%"
+                          }
+                          override fun onStartTrackingTouch(s: SeekBar?) {}
+                          override fun onStopTrackingTouch(s: SeekBar?) {
+                              onSet(progress + min); restartIfRunning()
+                          }
+                      })
+                  }
+                  col.addView(sb)
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/OverlayService.kt')"
+          cat > 'app/src/main/java/com/gamekeys/overlay/OverlayService.kt' <<'__EOF__'
+          package com.gamekeys.overlay
+
+          import android.annotation.SuppressLint
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Build
+          import android.os.IBinder
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.inputmethod.InputMethodManager
+          import android.widget.GridLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class OverlayService : Service() {
+
+              companion object {
+                  const val ACTION_STOP = "com.gamekeys.overlay.STOP"
+                  private const val CHANNEL = "overlay"
+                  @Volatile var running = false
+                      private set
+              }
+
+              private lateinit var wm: WindowManager
+              private lateinit var prefs: Prefs
+              private lateinit var dirKeys: IntArray
+              private lateinit var dirView: DirectionView
+              private var latchButton: KeyButton? = null
+              private val windows = mutableListOf<View>()
+              private var dirMask = 0
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  startAsForeground()
+                  running = true
+                  prefs = Prefs(this)
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  dirKeys = prefs.dirKeys
+
+                  if (!GameKeyIme.isSelected(this)) {
+                      Toast.makeText(
+                          this,
+                          "현재 키보드가 '게임 오버레이 키보드'가 아닙니다.\n⌨ 버튼을 눌러 바꿔야 키가 전달됩니다.",
+                          Toast.LENGTH_LONG
+                      ).show()
+                  }
+                  buildDirectionWindow()
+                  buildButtonWindow()
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) stopSelf()
+                  return START_NOT_STICKY
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  latchButton?.setLatched(false)
+                  setDirection(0)
+                  KeyInjector.releaseAll()
+                  windows.forEach { runCatching { wm.removeView(it) } }
+                  windows.clear()
+                  super.onDestroy()
+              }
+
+              // ───────────────────────── 창 구성 ─────────────────────────
+
+              private fun dp(v: Float): Int = TypedValue.applyDimension(
+                  TypedValue.COMPLEX_UNIT_DIP, v * prefs.scale, resources.displayMetrics
+              ).toInt()
+
+              private fun buildDirectionWindow() {
+                  val size = dp(170f)
+                  dirView = DirectionView(this, prefs.joystick) { setDirection(it) }
+                  dirView.layoutParams = LinearLayout.LayoutParams(size, size)
+
+                  val modeBtn = handleButton(if (prefs.joystick) "◎" else "✚")
+                  modeBtn.setOnClickListener {
+                      val joy = !dirView.joystick
+                      prefs.joystick = joy
+                      dirView.setMode(joy)
+                      dirView.invalidate()
+                      modeBtn.text = if (joy) "◎" else "✚"
+                  }
+                  val dm = resources.displayMetrics
+                  addWindow("dir", dirView, listOf(modeBtn), dp(24f), dm.heightPixels - size - dp(70f))
+              }
+
+              private fun buildButtonWindow() {
+                  val s = dp(74f)
+                  val gap = dp(6f)
+                  val grid = GridLayout(this).apply { columnCount = 2; rowCount = 2 }
+
+                  val latch = KeyButton(this, "원키", prefs.latchKeys, true, s)
+                  latchButton = latch
+                  val buttons = listOf(
+                      latch,
+                      KeyButton(this, "탭", intArrayOf(prefs.tabKey), false, s),
+                      KeyButton(this, "줍기", intArrayOf(prefs.pickupKey), false, s),
+                      KeyButton(this, "스페이스", intArrayOf(prefs.spaceKey), false, s)
+                  )
+                  for (b in buttons) {
+                      grid.addView(b, GridLayout.LayoutParams().apply {
+                          width = s; height = s; setMargins(gap, gap, gap, gap)
+                      })
+                  }
+                  val dm = resources.displayMetrics
+                  val w = s * 2 + gap * 4
+                  val kbBtn = handleButton("⌨")
+                  kbBtn.setOnClickListener {
+                      try {
+                          getSystemService(InputMethodManager::class.java).showInputMethodPicker()
+                      } catch (_: Throwable) {
+                          Toast.makeText(this, "알림창에서 키보드를 바꿔 주세요", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+                  addWindow("btn", grid, listOf(kbBtn), dm.widthPixels - w - dp(24f), dm.heightPixels - w - dp(70f))
+              }
+
+              private fun handleButton(label: String) = TextView(this).apply {
+                  text = label
+                  setTextColor(Color.WHITE)
+                  gravity = Gravity.CENTER
+                  setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(15f).toFloat())
+                  setPadding(dp(10f), 0, dp(10f), 0)
+              }
+
+              /** 위쪽에 드래그 손잡이(⠿)와 숨기기(—) 버튼이 달린 이동 가능한 오버레이 창을 만든다. */
+              private fun addWindow(name: String, content: View, extra: List<TextView>, defX: Int, defY: Int) {
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+                  val handle = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(8f).toFloat(); setColor(0xAA000000.toInt())
+                      }
+                  }
+                  val grip = handleButton("⠿ 이동").apply { gravity = Gravity.CENTER_VERTICAL or Gravity.START }
+                  handle.addView(grip, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+                  extra.forEach { handle.addView(it, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT)) }
+                  val hide = handleButton("—")
+                  handle.addView(hide, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT))
+
+                  root.addView(handle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(30f)).apply {
+                      bottomMargin = dp(4f)
+                  })
+                  root.addView(content)
+                  root.alpha = prefs.opacity
+
+                  hide.setOnClickListener {
+                      val show = content.visibility != View.VISIBLE
+                      if (!show && content === dirView) dirView.reset()
+                      content.visibility = if (show) View.VISIBLE else View.GONE
+                      hide.text = if (show) "—" else "□"
+                  }
+
+                  val type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      type,
+                      // 포커스를 가져가지 않아야 게임 창이 키 입력을 받는다
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      val (x, y) = prefs.pos(name, defX.coerceAtLeast(0), defY.coerceAtLeast(0))
+                      this.x = x; this.y = y
+                  }
+                  grip.setOnTouchListener(DragListener(root, lp, name))
+                  wm.addView(root, lp)
+                  windows += root
+              }
+
+              private inner class DragListener(
+                  private val root: View,
+                  private val lp: WindowManager.LayoutParams,
+                  private val name: String
+              ) : View.OnTouchListener {
+                  private var startX = 0
+                  private var startY = 0
+                  private var touchX = 0f
+                  private var touchY = 0f
+
+                  @SuppressLint("ClickableViewAccessibility")
+                  override fun onTouch(v: View, e: MotionEvent): Boolean {
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              startX = lp.x; startY = lp.y; touchX = e.rawX; touchY = e.rawY
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              lp.x = startX + (e.rawX - touchX).toInt()
+                              lp.y = startY + (e.rawY - touchY).toInt()
+                              wm.updateViewLayout(root, lp)
+                          }
+                          MotionEvent.ACTION_UP -> prefs.savePos(name, lp.x, lp.y)
+                      }
+                      return true
+                  }
+              }
+
+              // ───────────────────────── 방향 입력 ─────────────────────────
+
+              private fun setDirection(mask: Int) {
+                  val bits = intArrayOf(DirectionView.UP, DirectionView.DOWN, DirectionView.LEFT, DirectionView.RIGHT)
+                  for (i in bits.indices) {
+                      if (i >= dirKeys.size) break
+                      val now = (mask and bits[i]) != 0
+                      val before = (dirMask and bits[i]) != 0
+                      if (now && !before) KeyInjector.press(dirKeys[i])
+                      if (!now && before) KeyInjector.release(dirKeys[i])
+                  }
+                  dirMask = mask
+              }
+
+              // ───────────────────────── 포그라운드 알림 ─────────────────────────
+
+              private fun startAsForeground() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "오버레이 키보드", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val stopIntent = PendingIntent.getService(
+                      this, 0, Intent(this, OverlayService::class.java).setAction(ACTION_STOP),
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val openIntent = PendingIntent.getActivity(
+                      this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val n = Notification.Builder(this, CHANNEL)
+                      .setSmallIcon(android.R.drawable.ic_menu_edit)
+                      .setContentTitle("게임 오버레이 키보드 실행 중")
+                      .setContentText("눌러서 설정 열기")
+                      .setContentIntent(openIntent)
+                      .addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?, "종료", stopIntent).build())
+                      .setOngoing(true)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  } else {
+                      startForeground(1, n)
+                  }
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/Prefs.kt')"
+          cat > 'app/src/main/java/com/gamekeys/overlay/Prefs.kt' <<'__EOF__'
+          package com.gamekeys.overlay
+
+          import android.content.Context
+          import android.view.KeyEvent
+
+          class Prefs(ctx: Context) {
+              private val sp = ctx.getSharedPreferences("config", Context.MODE_PRIVATE)
+
+              /** false = 방향키(D-패드), true = 조이스틱 */
+              var joystick: Boolean
+                  get() = sp.getBoolean("joystick", false)
+                  set(v) = sp.edit().putBoolean("joystick", v).apply()
+
+              /** 위, 아래, 왼쪽, 오른쪽 순서 */
+              var dirKeys: IntArray
+                  get() = ints("dirKeys", ARROWS)
+                  set(v) = putInts("dirKeys", v)
+
+              /** 원키(넘버락): 켜면 계속 누르고 있을 키 목록 */
+              var latchKeys: IntArray
+                  get() = ints("latchKeys", intArrayOf())
+                  set(v) = putInts("latchKeys", v)
+
+              var pickupKey: Int
+                  get() = sp.getInt("pickupKey", KeyEvent.KEYCODE_Z)
+                  set(v) = sp.edit().putInt("pickupKey", v).apply()
+
+              var tabKey: Int
+                  get() = sp.getInt("tabKey", KeyEvent.KEYCODE_TAB)
+                  set(v) = sp.edit().putInt("tabKey", v).apply()
+
+              var spaceKey: Int
+                  get() = sp.getInt("spaceKey", KeyEvent.KEYCODE_SPACE)
+                  set(v) = sp.edit().putInt("spaceKey", v).apply()
+
+              /** 크기 배율 0.6 ~ 1.6 */
+              var scale: Float
+                  get() = sp.getFloat("scale", 1f)
+                  set(v) = sp.edit().putFloat("scale", v).apply()
+
+              /** 불투명도 0.2 ~ 1.0 */
+              var opacity: Float
+                  get() = sp.getFloat("opacity", 0.7f)
+                  set(v) = sp.edit().putFloat("opacity", v).apply()
+
+              fun pos(name: String, defX: Int, defY: Int): Pair<Int, Int> =
+                  sp.getInt("${name}_x", defX) to sp.getInt("${name}_y", defY)
+
+              fun savePos(name: String, x: Int, y: Int) =
+                  sp.edit().putInt("${name}_x", x).putInt("${name}_y", y).apply()
+
+              fun resetPositions() = sp.edit()
+                  .remove("dir_x").remove("dir_y").remove("btn_x").remove("btn_y").apply()
+
+              private fun ints(key: String, def: IntArray): IntArray {
+                  val s = sp.getString(key, null) ?: return def
+                  if (s.isEmpty()) return intArrayOf()
+                  return s.split(",").mapNotNull { it.toIntOrNull() }.toIntArray()
+              }
+
+              private fun putInts(key: String, v: IntArray) =
+                  sp.edit().putString(key, v.joinToString(",")).apply()
+
+              companion object {
+                  val ARROWS = intArrayOf(
+                      KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
+                      KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT
+                  )
+                  val WASD = intArrayOf(
+                      KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_D
+                  )
+                  val NUMPAD = intArrayOf(
+                      KeyEvent.KEYCODE_NUMPAD_8, KeyEvent.KEYCODE_NUMPAD_2,
+                      KeyEvent.KEYCODE_NUMPAD_4, KeyEvent.KEYCODE_NUMPAD_6
+                  )
+              }
+          }
+          __EOF__
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GameOverlayKeyboard-apk
+          path: app/build/outputs/apk/debug/*.apk
