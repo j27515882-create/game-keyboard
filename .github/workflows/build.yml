@@ -56,8 +56,8 @@ jobs:
                   applicationId = "com.gamekeys.overlay"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "2.0"
+                  versionCode = 3
+                  versionName = "2.1"
               }
               buildTypes {
                   release { isMinifyEnabled = false }
@@ -837,6 +837,7 @@ jobs:
                   KeyInjector.releaseAll()
                   windows.forEach { runCatching { wm.removeView(it) } }
                   windows.clear()
+                  placed.clear()
                   super.onDestroy()
               }
 
@@ -860,7 +861,7 @@ jobs:
                       modeBtn.text = if (joy) "◎" else "✚"
                   }
                   val dm = resources.displayMetrics
-                  addWindow("dir", dirView, listOf(modeBtn), dp(24f), dm.heightPixels - size - dp(70f))
+                  addWindow("dir", dirView, listOf(modeBtn), Gravity.BOTTOM or Gravity.START)
               }
 
               private fun buildButtonWindow() {
@@ -891,7 +892,7 @@ jobs:
                           Toast.makeText(this, "알림창에서 키보드를 바꿔 주세요", Toast.LENGTH_SHORT).show()
                       }
                   }
-                  addWindow("btn", grid, listOf(kbBtn), dm.widthPixels - w - dp(24f), dm.heightPixels - w - dp(70f))
+                  addWindow("btn", grid, listOf(kbBtn), Gravity.BOTTOM or Gravity.END)
               }
 
               private fun handleButton(label: String) = TextView(this).apply {
@@ -903,7 +904,7 @@ jobs:
               }
 
               /** 위쪽에 드래그 손잡이(⠿)와 숨기기(—) 버튼이 달린 이동 가능한 오버레이 창을 만든다. */
-              private fun addWindow(name: String, content: View, extra: List<TextView>, defX: Int, defY: Int) {
+              private fun addWindow(name: String, content: View, extra: List<TextView>, corner: Int) {
                   val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
                   val handle = LinearLayout(this).apply {
@@ -938,24 +939,48 @@ jobs:
                       WindowManager.LayoutParams.WRAP_CONTENT,
                       type,
                       // 포커스를 가져가지 않아야 게임 창이 키 입력을 받는다
-                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                       PixelFormat.TRANSLUCENT
                   ).apply {
-                      gravity = Gravity.TOP or Gravity.START
-                      val (x, y) = prefs.pos(name, defX.coerceAtLeast(0), defY.coerceAtLeast(0))
+                      // 화면 모서리 기준 위치 → 세로/가로 화면이 바뀌어도 화면 안에 남는다
+                      gravity = corner
+                      val (x, y) = prefs.pos(name, dp(20f), dp(20f))
                       this.x = x; this.y = y
                   }
-                  grip.setOnTouchListener(DragListener(root, lp, name))
+                  grip.setOnTouchListener(DragListener(root, lp, name, corner))
                   wm.addView(root, lp)
                   windows += root
+                  placed += Triple(root, lp, name)
+                  root.post { clamp(root, lp) }
+              }
+
+              private val placed = mutableListOf<Triple<View, WindowManager.LayoutParams, String>>()
+
+              /** 창이 화면 밖으로 나가지 않게 위치를 맞춘다 */
+              private fun clamp(root: View, lp: WindowManager.LayoutParams) {
+                  val dm = resources.displayMetrics
+                  val maxX = (dm.widthPixels - root.width).coerceAtLeast(0)
+                  val maxY = (dm.heightPixels - root.height).coerceAtLeast(0)
+                  lp.x = lp.x.coerceIn(0, maxX)
+                  lp.y = lp.y.coerceIn(0, maxY)
+                  runCatching { wm.updateViewLayout(root, lp) }
+              }
+
+              override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+                  super.onConfigurationChanged(newConfig)
+                  // 게임이 가로 화면으로 바뀌면 창 위치를 다시 화면 안으로
+                  for ((root, lp, _) in placed) root.post { clamp(root, lp) }
               }
 
               private inner class DragListener(
                   private val root: View,
                   private val lp: WindowManager.LayoutParams,
-                  private val name: String
+                  private val name: String,
+                  corner: Int
               ) : View.OnTouchListener {
+                  // 오른쪽/아래 기준 창은 손가락 방향과 좌표 방향이 반대
+                  private val sx = if ((corner and Gravity.END) == Gravity.END) -1 else 1
+                  private val sy = if ((corner and Gravity.BOTTOM) == Gravity.BOTTOM) -1 else 1
                   private var startX = 0
                   private var startY = 0
                   private var touchX = 0f
@@ -968,9 +993,9 @@ jobs:
                               startX = lp.x; startY = lp.y; touchX = e.rawX; touchY = e.rawY
                           }
                           MotionEvent.ACTION_MOVE -> {
-                              lp.x = startX + (e.rawX - touchX).toInt()
-                              lp.y = startY + (e.rawY - touchY).toInt()
-                              wm.updateViewLayout(root, lp)
+                              lp.x = startX + sx * (e.rawX - touchX).toInt()
+                              lp.y = startY + sy * (e.rawY - touchY).toInt()
+                              clamp(root, lp)
                           }
                           MotionEvent.ACTION_UP -> prefs.savePos(name, lp.x, lp.y)
                       }
@@ -1070,13 +1095,13 @@ jobs:
                   set(v) = sp.edit().putFloat("opacity", v).apply()
 
               fun pos(name: String, defX: Int, defY: Int): Pair<Int, Int> =
-                  sp.getInt("${name}_x", defX) to sp.getInt("${name}_y", defY)
+                  sp.getInt("${name}_x2", defX) to sp.getInt("${name}_y2", defY)
 
               fun savePos(name: String, x: Int, y: Int) =
-                  sp.edit().putInt("${name}_x", x).putInt("${name}_y", y).apply()
+                  sp.edit().putInt("${name}_x2", x).putInt("${name}_y2", y).apply()
 
               fun resetPositions() = sp.edit()
-                  .remove("dir_x").remove("dir_y").remove("btn_x").remove("btn_y").apply()
+                  .remove("dir_x2").remove("dir_y2").remove("btn_x2").remove("btn_y2").apply()
 
               private fun ints(key: String, def: IntArray): IntArray {
                   val s = sp.getString(key, null) ?: return def
@@ -1102,6 +1127,47 @@ jobs:
               }
           }
           __EOF__
+          mkdir -p "$HOME/.android"
+          base64 -d > "$HOME/.android/debug.keystore" <<'__KEYSTORE__'
+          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
+          1p9/BhrYQo9FpaEARmw5RyibEU6/WF3ydzNbwFEjNlMYsFjQgWgd/wqyP7kJjc415/L4pVZGLYQq
+          ZOA+r//EADp2SydasHyMgV9c6efTxMPbRhLhfgQ0a4RTQeTiL5qcoTHB/qvwJyRkeFPYwBZX6hhO
+          Tteilc5db/Mm/pnNGV+eVMNfYiHSlHIpEeWdEzlZmNsu5BjeQyEML93cbtnRyDtdFsby6nBaJ93+
+          WV2eeRLLAJiRdXctkkMSjRlUj5n/gSsAn32laarZfREA7w88xkzLVEHQoB4kswIDAQABoyEwHzAd
+          BgNVHQ4EFgQUL3u+20quGCGw5NT9M52vp4oxJqswDQYJKoZIhvcNAQEMBQADggEBAJtLMvoruqcN
+          PJjhX/iPqIsMBvCkS3xqTl+drSnOxrdsD95rFhKDAQ1QLsCXZlEIvT6YnmJc6sIH01xLX1ka2Uma
+          J2eTsZEtMiHIXB27gzjO+Zu3DVeyLilej66Np1t+FS/kTINhLEf/dM8ssZMAQNZWNn7g8+MwhJkm
+          oQfsKs9GB0fgsjT0oUpjtMkxSPcddcfLIUMYhudUKPSGrfP2AT4nkq9Zpd7jG3i2GOYx80Z1ikK0
+          +MPctkU/fsGLXNhJizyQp+vQjaeOfJ/v7cymtLaE/GK6b0cDkqJ8vJjOXMEHGNQhtrp8DBL0aMjY
+          pheNRSA33yL/4kng6qPlALn9PRF/URCs9iKnIt2vUulFjioTujWKQQ==
+          __KEYSTORE__
       - name: Build
         run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
