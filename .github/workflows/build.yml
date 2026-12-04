@@ -56,8 +56,8 @@ jobs:
                   applicationId = "com.gamekeys.overlay"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 3
-                  versionName = "2.1"
+                  versionCode = 4
+                  versionName = "3.0"
               }
               buildTypes {
                   release { isMinifyEnabled = false }
@@ -256,7 +256,7 @@ jobs:
                           }
                           if (m != mask) {
                               mask = m
-                              if (m != 0) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                              if (m != 0) if (KeyInjector.haptic) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                               onChange(m)
                           }
                           invalidate()
@@ -274,31 +274,127 @@ jobs:
           import android.content.ComponentName
           import android.content.Context
           import android.inputmethodservice.InputMethodService
+          import android.os.Build
           import android.provider.Settings
+          import android.view.KeyEvent
           import android.view.View
+          import android.view.inputmethod.EditorInfo
           import android.view.inputmethod.InputMethodManager
 
           /**
-           * 화면에 자판을 띄우지 않는 "보이지 않는 키보드".
-           * 이 키보드가 선택되어 있으면 오버레이 버튼의 키 입력이 지금 화면의 게임으로 전달된다.
+           * 게임 모드 : 자판을 띄우지 않고 오버레이 버튼의 키를 게임으로 전달
+           * 키보드 모드 : 한글/영문 자판(SoftKeyboard)을 띄워 타이핑
            */
           class GameKeyIme : InputMethodService() {
+
+              private val hangul = Hangul()
+              private var keyboard: SoftKeyboard? = null
+              private val modeListener: (Boolean) -> Unit = { onModeChanged(it) }
 
               override fun onCreate() {
                   super.onCreate()
                   KeyInjector.ime = this
+                  Mode.listen(modeListener)
               }
 
               override fun onDestroy() {
+                  Mode.unlisten(modeListener)
                   KeyInjector.releaseAll()
                   if (KeyInjector.ime === this) KeyInjector.ime = null
                   super.onDestroy()
               }
 
-              // 자판 화면은 띄우지 않는다
-              override fun onEvaluateInputViewShown(): Boolean = false
+              override fun onEvaluateInputViewShown(): Boolean = !Mode.game
               override fun onEvaluateFullscreenMode(): Boolean = false
-              override fun onCreateInputView(): View = View(this)
+
+              override fun onCreateInputView(): View {
+                  val k = SoftKeyboard(this, this)
+                  keyboard = k
+                  return k
+              }
+
+              override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+                  super.onStartInputView(info, restarting)
+                  hangul.finish()
+                  keyboard?.reset()
+              }
+
+              override fun onFinishInput() {
+                  commitComposing()
+                  super.onFinishInput()
+              }
+
+              private fun onModeChanged(game: Boolean) {
+                  if (game) {
+                      commitComposing()
+                      requestHideSelf(0)
+                  } else if (Build.VERSION.SDK_INT >= 28) {
+                      requestShowSelf(0)
+                  }
+                  updateInputViewShown()
+              }
+
+              // ───────── 자판에서 호출 ─────────
+
+              fun typeChar(ch: Char, korean: Boolean) {
+                  val ic = currentInputConnection ?: return
+                  if (korean && Hangul.isJamo(ch)) {
+                      val done = hangul.input(ch)
+                      if (done.isNotEmpty()) ic.commitText(done, 1)
+                      ic.setComposingText(hangul.composing, 1)
+                  } else {
+                      commitComposing()
+                      ic.commitText(ch.toString(), 1)
+                  }
+              }
+
+              fun backspace() {
+                  val ic = currentInputConnection ?: return
+                  if (hangul.backspace()) {
+                      val c = hangul.composing
+                      ic.setComposingText(c, 1)
+                      if (c.isEmpty()) ic.finishComposingText()
+                  } else {
+                      sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+                  }
+              }
+
+              fun enter() {
+                  commitComposing()
+                  val ic = currentInputConnection ?: return
+                  val action = (currentInputEditorInfo?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
+                  val multiLine = ((currentInputEditorInfo?.inputType ?: 0) and EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+                  if (!multiLine && action in intArrayOf(
+                          EditorInfo.IME_ACTION_GO, EditorInfo.IME_ACTION_SEND, EditorInfo.IME_ACTION_DONE,
+                          EditorInfo.IME_ACTION_SEARCH, EditorInfo.IME_ACTION_NEXT
+                      )
+                  ) {
+                      ic.performEditorAction(action)
+                  } else {
+                      sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+                  }
+              }
+
+              /** 조합 중인 한글을 확정 */
+              fun commitComposing() {
+                  val ic = currentInputConnection
+                  val s = hangul.finish()
+                  if (ic == null) return
+                  if (s.isNotEmpty()) ic.commitText(s, 1) else ic.finishComposingText()
+              }
+
+              /** 미니 버튼의 "글자 입력" 기능 */
+              fun commitPlain(text: String) {
+                  commitComposing()
+                  currentInputConnection?.commitText(text, 1)
+              }
+
+              /** 다른(평소) 키보드로 전환 */
+              fun switchToOtherKeyboard() {
+                  commitComposing()
+                  val ok = if (Build.VERSION.SDK_INT >= 28) switchToPreviousInputMethod() else false
+                  if (!ok) getSystemService(InputMethodManager::class.java).showInputMethodPicker()
+              }
 
               companion object {
                   fun id(ctx: Context): String = ComponentName(ctx, GameKeyIme::class.java).flattenToShortString()
@@ -310,6 +406,121 @@ jobs:
 
                   fun isSelected(ctx: Context): Boolean =
                       Settings.Secure.getString(ctx.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) == id(ctx)
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/Hangul.kt')"
+          cat > 'app/src/main/java/com/gamekeys/overlay/Hangul.kt' <<'__EOF__'
+          package com.gamekeys.overlay
+
+          /**
+           * 두벌식 한글 조합기.
+           * input() 은 (확정할 글자, 조합 중인 글자) 를 돌려준다.
+           */
+          class Hangul {
+              companion object {
+                  private const val CHO = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
+                  private const val JUNG = "ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ"
+                  private const val JONG = " ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ"
+
+                  private val VOWEL_PAIRS = mapOf(
+                      "ㅗㅏ" to 'ㅘ', "ㅗㅐ" to 'ㅙ', "ㅗㅣ" to 'ㅚ', "ㅜㅓ" to 'ㅝ',
+                      "ㅜㅔ" to 'ㅞ', "ㅜㅣ" to 'ㅟ', "ㅡㅣ" to 'ㅢ'
+                  )
+                  private val JONG_PAIRS = mapOf(
+                      "ㄱㅅ" to 'ㄳ', "ㄴㅈ" to 'ㄵ', "ㄴㅎ" to 'ㄶ', "ㄹㄱ" to 'ㄺ', "ㄹㅁ" to 'ㄻ',
+                      "ㄹㅂ" to 'ㄼ', "ㄹㅅ" to 'ㄽ', "ㄹㅌ" to 'ㄾ', "ㄹㅍ" to 'ㄿ', "ㄹㅎ" to 'ㅀ', "ㅂㅅ" to 'ㅄ'
+                  )
+                  private val JONG_SPLIT = JONG_PAIRS.entries.associate { it.value to it.key }
+
+                  fun isVowel(c: Char) = JUNG.indexOf(c) >= 0
+                  fun isJamo(c: Char) = CHO.indexOf(c) >= 0 || JUNG.indexOf(c) >= 0 || JONG.indexOf(c) > 0
+              }
+
+              private data class S(val cho: Char?, val jung: Char?, val jong: Char?)
+
+              private var cur = S(null, null, null)
+              private val history = ArrayList<S>()
+
+              val composing: String get() = render(cur)
+              val isComposing: Boolean get() = cur.cho != null || cur.jung != null
+
+              private fun render(s: S): String {
+                  val (c, v, j) = s
+                  if (c != null && v != null) {
+                      val ci = CHO.indexOf(c)
+                      val vi = JUNG.indexOf(v)
+                      val ji = if (j == null) 0 else JONG.indexOf(j)
+                      return ((0xAC00 + (ci * 21 + vi) * 28 + ji).toChar()).toString()
+                  }
+                  return (c ?: v)?.toString() ?: ""
+              }
+
+              /** 조합을 끝내고 확정할 문자열 */
+              fun finish(): String {
+                  val r = composing
+                  cur = S(null, null, null)
+                  history.clear()
+                  return r
+              }
+
+              private fun start(s: S): String {
+                  val done = finish()
+                  cur = s
+                  return done
+              }
+
+              private fun set(s: S) {
+                  history += cur
+                  cur = s
+              }
+
+              /** 자모 하나 입력. 반환: 확정된 문자열 */
+              fun input(ch: Char): String {
+                  val (c, v, j) = cur
+                  if (!isVowel(ch)) {
+                      // 자음
+                      return when {
+                          c == null && v == null -> { set(S(ch, null, null)); "" }
+                          v == null -> start(S(ch, null, null))                 // 자음만 있는 상태
+                          c == null -> start(S(ch, null, null))                 // 모음만 있는 상태
+                          j == null && JONG.indexOf(ch) > 0 -> { set(S(c, v, ch)); "" }
+                          j == null -> start(S(ch, null, null))
+                          else -> {
+                              val pair = JONG_PAIRS["$j$ch"]
+                              if (pair != null) { set(S(c, v, pair)); "" } else start(S(ch, null, null))
+                          }
+                      }
+                  } else {
+                      // 모음
+                      return when {
+                          c == null && v == null -> { set(S(null, ch, null)); "" }
+                          v == null -> { set(S(c, ch, null)); "" }
+                          j == null -> {
+                              val pair = VOWEL_PAIRS["$v$ch"]
+                              if (pair != null) { set(S(c, pair, null)); "" } else start(S(null, ch, null))
+                          }
+                          else -> {
+                              // 받침이 다음 글자의 초성으로 넘어감
+                              val split = JONG_SPLIT[j]
+                              val keep: Char?
+                              val move: Char
+                              if (split != null) { keep = split[0]; move = split[1] } else { keep = null; move = j }
+                              cur = S(c, v, keep)
+                              val done = finish()
+                              cur = S(move, ch, null)
+                              history += S(move, null, null)
+                              done
+                          }
+                      }
+                  }
+              }
+
+              /** 조합 중이면 한 단계 지우고 true, 아니면 false */
+              fun backspace(): Boolean {
+                  if (!isComposing) return false
+                  cur = if (history.isNotEmpty()) history.removeAt(history.size - 1) else S(null, null, null)
+                  return true
               }
           }
           __EOF__
@@ -367,7 +578,7 @@ jobs:
               override fun onTouchEvent(e: MotionEvent): Boolean {
                   when (e.actionMasked) {
                       MotionEvent.ACTION_DOWN -> {
-                          performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                          if (KeyInjector.haptic) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                           if (latch) setLatched(!isOn)
                           else { keys.forEach { KeyInjector.press(it) }; updateLook(true) }
                       }
@@ -411,6 +622,9 @@ jobs:
 
               val isReady: Boolean get() = ime != null
 
+              /** 버튼 진동 여부 (설정값) */
+              @Volatile var haptic = true
+
               fun press(code: Int) = main.post {
                   val c = counts[code] ?: 0
                   counts[code] = c + 1
@@ -447,6 +661,30 @@ jobs:
                       ic.sendKeyEvent(ev)
                   } catch (_: Throwable) {
                   }
+              }
+
+              /** 키를 한 번 눌렀다 뗌 (수정키 포함) */
+              fun tap(code: Int, mods: IntArray = intArrayOf()) {
+                  mods.forEach { press(it) }
+                  press(code)
+                  release(code)
+                  mods.reversed().forEach { release(it) }
+              }
+
+              /**
+               * 미리 등록한 글자 입력. preEnter = 채팅창을 열기 위해 먼저 Enter,
+               * postEnter = 입력 후 Enter 로 보내기. 채팅창이 열리고 입력칸이 잡힐 시간을 둔다.
+               */
+              fun typeText(text: String, preEnter: Boolean, postEnter: Boolean) {
+                  var delay = 0L
+                  if (preEnter) {
+                      tap(KeyEvent.KEYCODE_ENTER)
+                      delay = 400L
+                  }
+                  main.postDelayed({
+                      ime?.commitPlain(text)
+                      if (postEnter) main.postDelayed({ tap(KeyEvent.KEYCODE_ENTER) }, 150L)
+                  }, delay)
               }
 
               /** 현재 눌려 있는 수정키(Shift/Ctrl/Alt)를 메타 상태로 함께 보낸다. */
@@ -537,7 +775,13 @@ jobs:
           import android.provider.Settings
           import android.util.TypedValue
           import android.view.ViewGroup
+          import android.view.KeyEvent
+          import android.view.View
           import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.EditText
+          import android.widget.RadioButton
+          import android.widget.RadioGroup
           import android.widget.LinearLayout
           import android.widget.ScrollView
           import android.widget.SeekBar
@@ -557,6 +801,8 @@ jobs:
               private lateinit var pickupBtn: Button
               private lateinit var tabBtn: Button
               private lateinit var spaceBtn: Button
+              private lateinit var hapticBtn: Button
+              private val miniBtns = ArrayList<Button>()
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
@@ -616,12 +862,17 @@ jobs:
                   tabBtn = button("") { pickOne("탭 버튼 키") { prefs.tabKey = it; refresh(); restartIfRunning() } }
                   spaceBtn = button("") { pickOne("스페이스 버튼 키") { prefs.spaceKey = it; refresh(); restartIfRunning() } }
 
-                  section("4. 모양")
+                  section("4. 미니 버튼 (10개)")
+                  text("게임 화면의 ★ 미니 버튼으로 필요할 때만 꺼내 씁니다. 눌러서 각 버튼을 설정하세요.")
+                  for (i in 0 until 10) miniBtns += button("") { editMini(i) }
+
+                  section("5. 모양")
                   slider("크기", 60, 160, (prefs.scale * 100).toInt()) { prefs.scale = it / 100f }
                   slider("불투명도", 20, 100, (prefs.opacity * 100).toInt()) { prefs.opacity = it / 100f }
                   button("버튼 위치 초기화") { prefs.resetPositions(); restartIfRunning() }
+                  hapticBtn = button("") { prefs.haptic = !prefs.haptic; refresh(); restartIfRunning() }
 
-                  section("5. 실행")
+                  section("6. 실행")
                   startBtn = button("") {
                       if (OverlayService.running) stopService(Intent(this, OverlayService::class.java))
                       else startOverlay()
@@ -633,7 +884,10 @@ jobs:
                           "• 각 창 위쪽 '⠿ 이동'을 끌어서 위치를 옮깁니다.\n" +
                           "• 방향키 창의 ✚/◎ 버튼으로 방향키 ↔ 조이스틱을 바로 바꿉니다.\n" +
                           "• '—' 버튼으로 창을 접고 '□'로 다시 펼칩니다.\n" +
-                          "• 채팅할 때는 버튼 창의 ⌨를 눌러 평소 키보드로 바꾸고, 게임으로 돌아오면 다시 '게임 오버레이 키보드'로 바꾸세요.\n" +
+                          "• 왼쪽 위 '🎮 게임' 버튼을 누르면 '⌨ 키보드' 모드가 되어 조작 버튼이 숨고, 채팅칸을 누르면 한글/영문 자판이 나옵니다. 자판의 '🎮게임' 키나 같은 버튼으로 게임 모드로 돌아옵니다.\n" +
+                          "• '★ 미니'로 미니 버튼 10개를 보이거나 숨깁니다.\n" +
+                          "• 미니 버튼의 '글자 입력'은 채팅을 열고(앞 Enter) 글자를 넣고 보내기(뒤 Enter)까지 한 번에 합니다.\n" +
+                          "• 오버레이를 끄면 이 키보드는 일반 한글 자판으로 동작합니다.\n" +
                           "• 원키는 한 번 누르면 지정한 키들을 계속 누른 상태(ON), 다시 누르면 뗍니다(OFF).\n" +
                           "• 끄려면 알림의 '종료'를 누르세요."
                   )
@@ -655,6 +909,8 @@ jobs:
                   pickupBtn.text = "줍기 키: ${KeyList.label(prefs.pickupKey)}"
                   tabBtn.text = "탭 버튼 키: ${KeyList.label(prefs.tabKey)}"
                   spaceBtn.text = "스페이스 버튼 키: ${KeyList.label(prefs.spaceKey)}"
+                  hapticBtn.text = "버튼 진동: ${if (prefs.haptic) "켜짐" else "꺼짐"}  (눌러서 전환)"
+                  for (i in miniBtns.indices) miniBtns[i].text = "미니 ${i + 1}: ${prefs.mini(i).describe()}"
                   startBtn.text = if (OverlayService.running) "■ 오버레이 끄기" else "▶ 오버레이 켜기"
               }
 
@@ -693,6 +949,74 @@ jobs:
 
               private fun save(keys: IntArray) {
                   prefs.dirKeys = keys; refresh(); restartIfRunning()
+              }
+
+              /** 미니 버튼 설정 창 */
+              private fun editMini(i: Int) {
+                  val cur = prefs.mini(i)
+                  var key = if (cur.type == MiniAction.KEY) cur.key else KeyEvent.KEYCODE_1
+                  val pad = dp(18)
+                  val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, dp(8), pad, 0) }
+                  fun label(t: String) = TextView(this).apply { text = t; setPadding(0, dp(10), 0, dp(2)) }.also { box.addView(it) }
+
+                  label("버튼에 보일 이름 (비우면 자동)")
+                  val name = EditText(this).apply { setText(cur.label); setSingleLine(); hint = "예: 포션" }
+                  box.addView(name)
+
+                  label("종류")
+                  val group = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+                  val rKey = RadioButton(this).apply { text = "키 누르기"; id = View.generateViewId() }
+                  val rText = RadioButton(this).apply { text = "글자 입력"; id = View.generateViewId() }
+                  val rNone = RadioButton(this).apply { text = "비움"; id = View.generateViewId() }
+                  group.addView(rKey); group.addView(rText); group.addView(rNone)
+                  box.addView(group)
+
+                  // 키 설정
+                  val keyBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val keyBtn = Button(this).apply { isAllCaps = false; text = "키: ${KeyList.label(key)}" }
+                  keyBtn.setOnClickListener { pickOne("미니 ${i + 1} 키") { key = it; keyBtn.text = "키: ${KeyList.label(it)}" } }
+                  val cCtrl = CheckBox(this).apply { text = "Ctrl 누른 상태로"; isChecked = (cur.mods and MiniAction.CTRL) != 0 }
+                  val cShift = CheckBox(this).apply { text = "Shift 누른 상태로"; isChecked = (cur.mods and MiniAction.SHIFT) != 0 }
+                  val cAlt = CheckBox(this).apply { text = "Alt 누른 상태로"; isChecked = (cur.mods and MiniAction.ALT) != 0 }
+                  listOf(keyBtn, cCtrl, cShift, cAlt).forEach { keyBox.addView(it) }
+                  box.addView(keyBox)
+
+                  // 글자 설정
+                  val textBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val body = EditText(this).apply { setText(cur.text); hint = "입력할 글자 (예: 파티 구합니다)"; minLines = 2 }
+                  val cPre = CheckBox(this).apply { text = "입력 전에 Enter (채팅창 열기)"; isChecked = cur.type != MiniAction.TEXT || cur.preEnter }
+                  val cPost = CheckBox(this).apply { text = "입력 후 Enter (보내기)"; isChecked = cur.type != MiniAction.TEXT || cur.postEnter }
+                  listOf(body, cPre, cPost).forEach { textBox.addView(it) }
+                  box.addView(textBox)
+
+                  fun sync() {
+                      keyBox.visibility = if (rKey.isChecked) View.VISIBLE else View.GONE
+                      textBox.visibility = if (rText.isChecked) View.VISIBLE else View.GONE
+                  }
+                  group.setOnCheckedChangeListener { _, _ -> sync() }
+                  group.check(when (cur.type) { MiniAction.KEY -> rKey.id; MiniAction.TEXT -> rText.id; else -> rNone.id })
+                  sync()
+
+                  AlertDialog.Builder(this).setTitle("미니 버튼 ${i + 1}")
+                      .setView(ScrollView(this).apply { addView(box) })
+                      .setPositiveButton("저장") { _, _ ->
+                          val type = when {
+                              rKey.isChecked -> MiniAction.KEY
+                              rText.isChecked && body.text.isNotEmpty() -> MiniAction.TEXT
+                              else -> MiniAction.NONE
+                          }
+                          var mods = 0
+                          if (cCtrl.isChecked) mods = mods or MiniAction.CTRL
+                          if (cShift.isChecked) mods = mods or MiniAction.SHIFT
+                          if (cAlt.isChecked) mods = mods or MiniAction.ALT
+                          prefs.setMini(i, MiniAction(
+                              name.text.toString().trim(), type, key, mods,
+                              body.text.toString(), cPre.isChecked, cPost.isChecked
+                          ))
+                          refresh(); restartIfRunning()
+                      }
+                      .setNegativeButton("취소", null)
+                      .show()
               }
 
               private fun pickOne(titleText: String, cb: (Int) -> Unit) {
@@ -759,6 +1083,177 @@ jobs:
               }
           }
           __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/MiniAction.kt')"
+          cat > 'app/src/main/java/com/gamekeys/overlay/MiniAction.kt' <<'__EOF__'
+          package com.gamekeys.overlay
+
+          import android.view.KeyEvent
+
+          /**
+           * 미니 버튼 하나의 설정.
+           * type = KEY  : key 를 누름. mods 로 Ctrl/Shift/Alt 를 함께 누른 상태로 보낼 수 있음
+           * type = TEXT : 미리 등록한 글자를 입력. 앞/뒤로 Enter 를 붙일 수 있음 (채팅 열기/보내기)
+           */
+          data class MiniAction(
+              val label: String,
+              val type: Int,
+              val key: Int,
+              val mods: Int,
+              val text: String,
+              val preEnter: Boolean,
+              val postEnter: Boolean
+          ) {
+              companion object {
+                  const val KEY = 0
+                  const val TEXT = 1
+                  const val NONE = 2
+
+                  const val CTRL = 1
+                  const val SHIFT = 2
+                  const val ALT = 4
+
+                  fun empty() = MiniAction("", NONE, 0, 0, "", false, false)
+              }
+
+              val isEmpty get() = type == NONE
+
+              fun modKeys(): IntArray {
+                  val l = ArrayList<Int>()
+                  if ((mods and CTRL) != 0) l += KeyEvent.KEYCODE_CTRL_LEFT
+                  if ((mods and SHIFT) != 0) l += KeyEvent.KEYCODE_SHIFT_LEFT
+                  if ((mods and ALT) != 0) l += KeyEvent.KEYCODE_ALT_LEFT
+                  return l.toIntArray()
+              }
+
+              /** 버튼에 보일 글자 */
+              fun display(): String = when {
+                  label.isNotBlank() -> label
+                  type == KEY -> {
+                      val p = StringBuilder()
+                      if ((mods and CTRL) != 0) p.append("C+")
+                      if ((mods and SHIFT) != 0) p.append("S+")
+                      if ((mods and ALT) != 0) p.append("A+")
+                      p.append(KeyList.label(key)).toString()
+                  }
+                  type == TEXT -> text.take(4)
+                  else -> "·"
+              }
+
+              /** 설정 화면에 보일 설명 */
+              fun describe(): String = when (type) {
+                  KEY -> {
+                      val p = StringBuilder()
+                      if ((mods and CTRL) != 0) p.append("Ctrl+")
+                      if ((mods and SHIFT) != 0) p.append("Shift+")
+                      if ((mods and ALT) != 0) p.append("Alt+")
+                      "키 ${p}${KeyList.label(key)}"
+                  }
+                  TEXT -> "글자 \"${text.take(12)}${if (text.length > 12) "…" else ""}\"" +
+                      (if (preEnter) " ·앞Enter" else "") + (if (postEnter) " ·뒤Enter" else "")
+                  else -> "(비어 있음)"
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/MiniButton.kt')"
+          cat > 'app/src/main/java/com/gamekeys/overlay/MiniButton.kt' <<'__EOF__'
+          package com.gamekeys.overlay
+
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.HapticFeedbackConstants
+          import android.view.MotionEvent
+          import android.widget.TextView
+
+          /** 미니 버튼: 키(+Ctrl/Shift/Alt) 또는 미리 등록한 글자 입력 */
+          @SuppressLint("ViewConstructor", "AppCompatCustomView")
+          class MiniButton(ctx: Context, private val action: MiniAction, sizePx: Int) : TextView(ctx) {
+
+              private val corner = sizePx * 0.25f
+              private var held = false
+
+              init {
+                  gravity = Gravity.CENTER
+                  setTextColor(if (action.isEmpty) 0x88FFFFFF.toInt() else Color.WHITE)
+                  val label = action.display()
+                  setTextSize(TypedValue.COMPLEX_UNIT_PX, sizePx * if (label.length <= 2) 0.34f else 0.22f)
+                  maxLines = 2
+                  text = label
+                  look(false)
+              }
+
+              private fun look(active: Boolean) {
+                  background = GradientDrawable().apply {
+                      cornerRadius = corner
+                      setColor(
+                          when {
+                              active -> 0xCC3D7BFF.toInt()
+                              action.type == MiniAction.TEXT -> 0x99403020.toInt()
+                              else -> 0x99202020.toInt()
+                          }
+                      )
+                      setStroke(2, 0x88FFFFFF.toInt())
+                  }
+              }
+
+              @SuppressLint("ClickableViewAccessibility")
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  if (action.isEmpty) return true
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> {
+                          if (KeyInjector.haptic) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                          look(true)
+                          if (action.type == MiniAction.KEY) {
+                              // 수정키를 먼저 누르고, 키는 손을 뗄 때까지 누르고 있음
+                              action.modKeys().forEach { KeyInjector.press(it) }
+                              KeyInjector.press(action.key)
+                              held = true
+                          } else {
+                              KeyInjector.typeText(action.text, action.preEnter, action.postEnter)
+                          }
+                      }
+                      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                          look(false)
+                          if (held) {
+                              KeyInjector.release(action.key)
+                              action.modKeys().reversed().forEach { KeyInjector.release(it) }
+                              held = false
+                          }
+                      }
+                  }
+                  return true
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/Mode.kt')"
+          cat > 'app/src/main/java/com/gamekeys/overlay/Mode.kt' <<'__EOF__'
+          package com.gamekeys.overlay
+
+          /**
+           * 게임 모드 : 자판은 숨기고 오버레이 버튼으로 게임에 키를 보냄
+           * 키보드 모드 : 오버레이 조작 버튼은 숨기고, 이 앱의 한글/영문 자판으로 타이핑
+           */
+          object Mode {
+              var game = false
+                  private set
+
+              private val listeners = mutableListOf<(Boolean) -> Unit>()
+
+              fun set(gameMode: Boolean) {
+                  if (game == gameMode) return
+                  game = gameMode
+                  listeners.toList().forEach { it(gameMode) }
+              }
+
+              fun toggle() = set(!game)
+
+              fun listen(l: (Boolean) -> Unit) { listeners += l }
+              fun unlisten(l: (Boolean) -> Unit) { listeners -= l }
+          }
+          __EOF__
           mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/OverlayService.kt')"
           cat > 'app/src/main/java/com/gamekeys/overlay/OverlayService.kt' <<'__EOF__'
           package com.gamekeys.overlay
@@ -781,7 +1276,6 @@ jobs:
           import android.view.MotionEvent
           import android.view.View
           import android.view.WindowManager
-          import android.view.inputmethod.InputMethodManager
           import android.widget.GridLayout
           import android.widget.LinearLayout
           import android.widget.TextView
@@ -803,6 +1297,13 @@ jobs:
               private var latchButton: KeyButton? = null
               private val windows = mutableListOf<View>()
               private var dirMask = 0
+              private var dirRoot: View? = null
+              private var btnRoot: View? = null
+              private var miniRoot: View? = null
+              private var miniVisible = false
+              private lateinit var modeToggle: TextView
+              private lateinit var miniToggle: TextView
+              private val modeListener: (Boolean) -> Unit = { applyMode(it) }
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -813,16 +1314,22 @@ jobs:
                   prefs = Prefs(this)
                   wm = getSystemService(WINDOW_SERVICE) as WindowManager
                   dirKeys = prefs.dirKeys
+                  KeyInjector.haptic = prefs.haptic
+                  Mode.set(true)
 
                   if (!GameKeyIme.isSelected(this)) {
                       Toast.makeText(
                           this,
-                          "현재 키보드가 '게임 오버레이 키보드'가 아닙니다.\n⌨ 버튼을 눌러 바꿔야 키가 전달됩니다.",
+                          "현재 키보드가 '게임 오버레이 키보드'가 아닙니다.\n설정 앱의 ③번으로 바꿔야 키가 전달됩니다.",
                           Toast.LENGTH_LONG
                       ).show()
                   }
                   buildDirectionWindow()
                   buildButtonWindow()
+                  buildMiniWindow()
+                  buildToggleWindow()
+                  Mode.listen(modeListener)
+                  applyMode(Mode.game)
               }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -832,6 +1339,9 @@ jobs:
 
               override fun onDestroy() {
                   running = false
+                  Mode.unlisten(modeListener)
+                  // 오버레이가 꺼지면 자판으로 타이핑할 수 있도록 키보드 모드로 둔다
+                  Mode.set(false)
                   latchButton?.setLatched(false)
                   setDirection(0)
                   KeyInjector.releaseAll()
@@ -861,7 +1371,7 @@ jobs:
                       modeBtn.text = if (joy) "◎" else "✚"
                   }
                   val dm = resources.displayMetrics
-                  addWindow("dir", dirView, listOf(modeBtn), Gravity.BOTTOM or Gravity.START)
+                  dirRoot = addWindow("dir", dirView, listOf(modeBtn), Gravity.BOTTOM or Gravity.START)
               }
 
               private fun buildButtonWindow() {
@@ -882,17 +1392,74 @@ jobs:
                           width = s; height = s; setMargins(gap, gap, gap, gap)
                       })
                   }
-                  val dm = resources.displayMetrics
-                  val w = s * 2 + gap * 4
-                  val kbBtn = handleButton("⌨")
-                  kbBtn.setOnClickListener {
-                      try {
-                          getSystemService(InputMethodManager::class.java).showInputMethodPicker()
-                      } catch (_: Throwable) {
-                          Toast.makeText(this, "알림창에서 키보드를 바꿔 주세요", Toast.LENGTH_SHORT).show()
+                  btnRoot = addWindow("btn", grid, emptyList(), Gravity.BOTTOM or Gravity.END)
+              }
+
+              /** 미니 버튼 10개 (5 x 2). ★ 버튼으로 필요할 때만 보이게 한다 */
+              private fun buildMiniWindow() {
+                  val s = dp(50f)
+                  val gap = dp(3f)
+                  val grid = GridLayout(this).apply { columnCount = 5; rowCount = 2 }
+                  for (i in 0 until 10) {
+                      grid.addView(MiniButton(this, prefs.mini(i), s), GridLayout.LayoutParams().apply {
+                          width = s; height = s; setMargins(gap, gap, gap, gap)
+                      })
+                  }
+                  val root = addWindow("mini", grid, emptyList(), Gravity.TOP or Gravity.END)
+                  root.visibility = View.GONE
+                  miniRoot = root
+              }
+
+              /** 항상 보이는 작은 창: 게임/키보드 모드 전환 + 미니 버튼 보이기/숨기기 */
+              private fun buildToggleWindow() {
+                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  fun pill(label: String) = TextView(this).apply {
+                      text = label
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.WHITE)
+                      setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(14f).toFloat())
+                      setPadding(dp(12f), 0, dp(12f), 0)
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(18f).toFloat(); setColor(0xCC202020.toInt()); setStroke(2, 0x88FFFFFF.toInt())
                       }
                   }
-                  addWindow("btn", grid, listOf(kbBtn), Gravity.BOTTOM or Gravity.END)
+                  modeToggle = pill("🎮 게임")
+                  miniToggle = pill("★ 미니")
+                  row.addView(modeToggle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(38f)))
+                  row.addView(miniToggle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(38f)).apply {
+                      leftMargin = dp(6f)
+                  })
+                  modeToggle.setOnClickListener {
+                      if (!GameKeyIme.isSelected(this)) {
+                          Toast.makeText(this, "먼저 키보드를 '게임 오버레이 키보드'로 선택해 주세요", Toast.LENGTH_LONG).show()
+                      }
+                      Mode.toggle()
+                      if (!Mode.game) Toast.makeText(this, "키보드 모드: 채팅 입력칸을 누르면 자판이 나옵니다", Toast.LENGTH_SHORT).show()
+                  }
+                  miniToggle.setOnClickListener {
+                      miniVisible = !miniVisible
+                      applyMode(Mode.game)
+                  }
+                  addWindow("tog", row, emptyList(), Gravity.TOP or Gravity.START, hideable = false, gripLabel = "⠿")
+              }
+
+              /** 키보드 모드에서는 조작 버튼을 숨기고, 눌려 있던 키를 모두 뗀다 */
+              private fun applyMode(game: Boolean) {
+                  if (!game) {
+                      latchButton?.setLatched(false)
+                      dirView.reset()
+                      KeyInjector.releaseAll()
+                  }
+                  val vis = if (game) View.VISIBLE else View.GONE
+                  dirRoot?.visibility = vis
+                  btnRoot?.visibility = vis
+                  miniRoot?.visibility = if (game && miniVisible) View.VISIBLE else View.GONE
+                  if (::modeToggle.isInitialized) {
+                      modeToggle.text = if (game) "🎮 게임" else "⌨ 키보드"
+                      miniToggle.text = if (miniVisible) "★ 미니 숨김" else "★ 미니"
+                      miniToggle.visibility = vis
+                  }
+                  for ((root, lp, _) in placed) root.post { clamp(root, lp) }
               }
 
               private fun handleButton(label: String) = TextView(this).apply {
@@ -904,7 +1471,10 @@ jobs:
               }
 
               /** 위쪽에 드래그 손잡이(⠿)와 숨기기(—) 버튼이 달린 이동 가능한 오버레이 창을 만든다. */
-              private fun addWindow(name: String, content: View, extra: List<TextView>, corner: Int) {
+              private fun addWindow(
+                  name: String, content: View, extra: List<TextView>, corner: Int,
+                  hideable: Boolean = true, gripLabel: String = "⠿ 이동"
+              ): View {
                   val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
                   val handle = LinearLayout(this).apply {
@@ -914,11 +1484,11 @@ jobs:
                           cornerRadius = dp(8f).toFloat(); setColor(0xAA000000.toInt())
                       }
                   }
-                  val grip = handleButton("⠿ 이동").apply { gravity = Gravity.CENTER_VERTICAL or Gravity.START }
+                  val grip = handleButton(gripLabel).apply { gravity = Gravity.CENTER_VERTICAL or Gravity.START }
                   handle.addView(grip, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
                   extra.forEach { handle.addView(it, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT)) }
                   val hide = handleButton("—")
-                  handle.addView(hide, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT))
+                  if (hideable) handle.addView(hide, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT))
 
                   root.addView(handle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(30f)).apply {
                       bottomMargin = dp(4f)
@@ -952,6 +1522,7 @@ jobs:
                   windows += root
                   placed += Triple(root, lp, name)
                   root.post { clamp(root, lp) }
+                  return root
               }
 
               private val placed = mutableListOf<Triple<View, WindowManager.LayoutParams, String>>()
@@ -1094,6 +1665,37 @@ jobs:
                   get() = sp.getFloat("opacity", 0.7f)
                   set(v) = sp.edit().putFloat("opacity", v).apply()
 
+              /** 버튼 누를 때 진동 */
+              var haptic: Boolean
+                  get() = sp.getBoolean("haptic", true)
+                  set(v) = sp.edit().putBoolean("haptic", v).apply()
+
+              /** 미니 버튼 (0~9). 처음에는 숫자키 1~0 이 들어 있다 */
+              fun mini(i: Int): MiniAction {
+                  val p = "mini${i}_"
+                  if (!sp.contains(p + "type")) {
+                      val digit = if (i == 9) KeyEvent.KEYCODE_0 else KeyEvent.KEYCODE_1 + i
+                      return MiniAction("", MiniAction.KEY, digit, 0, "", false, false)
+                  }
+                  return MiniAction(
+                      sp.getString(p + "label", "") ?: "",
+                      sp.getInt(p + "type", MiniAction.NONE),
+                      sp.getInt(p + "key", 0),
+                      sp.getInt(p + "mods", 0),
+                      sp.getString(p + "text", "") ?: "",
+                      sp.getBoolean(p + "pre", false),
+                      sp.getBoolean(p + "post", false)
+                  )
+              }
+
+              fun setMini(i: Int, a: MiniAction) {
+                  val p = "mini${i}_"
+                  sp.edit().putString(p + "label", a.label).putInt(p + "type", a.type)
+                      .putInt(p + "key", a.key).putInt(p + "mods", a.mods)
+                      .putString(p + "text", a.text).putBoolean(p + "pre", a.preEnter)
+                      .putBoolean(p + "post", a.postEnter).apply()
+              }
+
               fun pos(name: String, defX: Int, defY: Int): Pair<Int, Int> =
                   sp.getInt("${name}_x2", defX) to sp.getInt("${name}_y2", defY)
 
@@ -1101,7 +1703,8 @@ jobs:
                   sp.edit().putInt("${name}_x2", x).putInt("${name}_y2", y).apply()
 
               fun resetPositions() = sp.edit()
-                  .remove("dir_x2").remove("dir_y2").remove("btn_x2").remove("btn_y2").apply()
+                  .remove("dir_x2").remove("dir_y2").remove("btn_x2").remove("btn_y2")
+                  .remove("mini_x2").remove("mini_y2").remove("tog_x2").remove("tog_y2").apply()
 
               private fun ints(key: String, def: IntArray): IntArray {
                   val s = sp.getString(key, null) ?: return def
@@ -1124,6 +1727,158 @@ jobs:
                       KeyEvent.KEYCODE_NUMPAD_8, KeyEvent.KEYCODE_NUMPAD_2,
                       KeyEvent.KEYCODE_NUMPAD_4, KeyEvent.KEYCODE_NUMPAD_6
                   )
+              }
+          }
+          __EOF__
+          mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/SoftKeyboard.kt')"
+          cat > 'app/src/main/java/com/gamekeys/overlay/SoftKeyboard.kt' <<'__EOF__'
+          package com.gamekeys.overlay
+
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Handler
+          import android.os.Looper
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.HapticFeedbackConstants
+          import android.view.MotionEvent
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          /** 키보드 모드에서 보이는 한글/영문/숫자 자판 */
+          @SuppressLint("ViewConstructor")
+          class SoftKeyboard(ctx: Context, private val ime: GameKeyIme) : LinearLayout(ctx) {
+
+              private enum class Page { KO, EN, SYM }
+
+              private var page = Page.KO
+              private var lastLetters = Page.KO
+              private var shift = false
+              private val handler = Handler(Looper.getMainLooper())
+              private val haptic = Prefs(ctx).haptic
+
+              private val ko = arrayOf("ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔ", "ㅁㄴㅇㄹㅎㅗㅓㅏㅣ", "ㅋㅌㅊㅍㅠㅜㅡ")
+              private val koShift = arrayOf("ㅃㅉㄸㄲㅆㅛㅕㅑㅒㅖ", "ㅁㄴㅇㄹㅎㅗㅓㅏㅣ", "ㅋㅌㅊㅍㅠㅜㅡ")
+              private val en = arrayOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
+              private val sym = arrayOf("1234567890", "-/:;()~@\"", ".,?!'#%*")
+
+              init {
+                  orientation = VERTICAL
+                  setBackgroundColor(0xFF1E1F24.toInt())
+                  val p = dp(4)
+                  setPadding(p, p, p, dp(8))
+                  build()
+              }
+
+              fun reset() {
+                  shift = false
+                  build()
+              }
+
+              private fun dp(v: Int) = TypedValue.applyDimension(
+                  TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
+              ).toInt()
+
+              private fun build() {
+                  removeAllViews()
+                  val rows = when (page) {
+                      Page.KO -> if (shift) koShift else ko
+                      Page.EN -> en
+                      Page.SYM -> sym
+                  }
+                  addView(row(rows[0].map { charKey(it) }))
+                  addView(row(rows[1].map { charKey(it) }, sidePad = page != Page.SYM))
+                  addView(
+                      row(
+                          listOf(fnKey(if (page == Page.SYM) "" else if (shift) "⬆" else "⇧", 1.5f, active = shift) {
+                              if (page != Page.SYM) { shift = !shift; build() }
+                          }) + rows[2].map { charKey(it) } +
+                              listOf(fnKey("⌫", 1.5f, repeat = true) { ime.backspace() })
+                      )
+                  )
+                  addView(
+                      row(
+                          listOf(
+                              fnKey("🎮게임", 1.6f, color = 0xFF3D7BFF.toInt()) { Mode.set(true) },
+                              fnKey(if (page == Page.SYM) (if (lastLetters == Page.KO) "가" else "ABC") else "?123", 1.3f) {
+                                  if (page == Page.SYM) page = lastLetters else { lastLetters = page; page = Page.SYM }
+                                  shift = false; build()
+                              },
+                              fnKey(if (page == Page.EN) "한" else "A", 1f) {
+                                  ime.commitComposing()
+                                  page = if (page == Page.EN) Page.KO else Page.EN
+                                  lastLetters = page; shift = false; build()
+                              },
+                              fnKey("스페이스", 3.6f) { ime.typeChar(' ', false) },
+                              fnKey("⌨", 1f) { ime.switchToOtherKeyboard() },
+                              fnKey("↵", 1.5f, color = 0xFF3D7BFF.toInt()) { ime.enter() }
+                          )
+                      )
+                  )
+              }
+
+              private fun row(keys: List<TextView>, sidePad: Boolean = false) = LinearLayout(context).apply {
+                  orientation = HORIZONTAL
+                  if (sidePad) setPadding(dp(16), 0, dp(16), 0)
+                  keys.forEach { k ->
+                      val w = (k.tag as? Float) ?: 1f
+                      addView(k, LayoutParams(0, dp(46), w).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) })
+                  }
+              }
+
+              private fun keyView(label: String, weight: Float, color: Int) = TextView(context).apply {
+                  text = label
+                  tag = weight
+                  gravity = Gravity.CENTER
+                  setTextColor(Color.WHITE)
+                  setTextSize(TypedValue.COMPLEX_UNIT_SP, if (label.length > 2) 14f else 20f)
+                  background = GradientDrawable().apply { cornerRadius = dp(6).toFloat(); setColor(color) }
+              }
+
+              private fun charKey(c: Char): TextView {
+                  val shown = if (page == Page.EN && shift) c.uppercaseChar() else c
+                  return keyView(shown.toString(), 1f, 0xFF3A3C44.toInt()).also { v ->
+                      touch(v, false) {
+                          ime.typeChar(shown, page == Page.KO)
+                          if (shift) { shift = false; build() }
+                      }
+                  }
+              }
+
+              private fun fnKey(
+                  label: String, weight: Float, color: Int = 0xFF2A2C33.toInt(),
+                  active: Boolean = false, repeat: Boolean = false, action: () -> Unit
+              ): TextView = keyView(label, weight, if (active) 0xFF5A6070.toInt() else color).also { v ->
+                  touch(v, repeat, action)
+              }
+
+              @SuppressLint("ClickableViewAccessibility")
+              private fun touch(v: TextView, repeat: Boolean, action: () -> Unit) {
+                  var repeater: Runnable? = null
+                  v.setOnTouchListener { _, e ->
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              v.alpha = 0.6f
+                              if (haptic) v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                              handler.post { action() } // 자판을 다시 그리는 동작이 터치 처리 중에 일어나지 않도록
+                              if (repeat) {
+                                  val r = object : Runnable {
+                                      override fun run() { action(); handler.postDelayed(this, 60) }
+                                  }
+                                  repeater = r
+                                  handler.postDelayed(r, 400)
+                              }
+                          }
+                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                              v.alpha = 1f
+                              repeater?.let { handler.removeCallbacks(it) }
+                              repeater = null
+                          }
+                      }
+                      true
+                  }
               }
           }
           __EOF__
