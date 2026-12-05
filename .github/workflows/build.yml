@@ -56,8 +56,8 @@ jobs:
                   applicationId = "com.gamekeys.overlay"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 4
-                  versionName = "3.0"
+                  versionCode = 5
+                  versionName = "3.1"
               }
               buildTypes {
                   release { isMinifyEnabled = false }
@@ -524,79 +524,6 @@ jobs:
               }
           }
           __EOF__
-          mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/KeyButton.kt')"
-          cat > 'app/src/main/java/com/gamekeys/overlay/KeyButton.kt' <<'__EOF__'
-          package com.gamekeys.overlay
-
-          import android.annotation.SuppressLint
-          import android.content.Context
-          import android.graphics.Color
-          import android.graphics.drawable.GradientDrawable
-          import android.util.TypedValue
-          import android.view.Gravity
-          import android.view.HapticFeedbackConstants
-          import android.view.MotionEvent
-          import android.widget.TextView
-
-          /**
-           * latch=false : 누르는 동안만 키를 누르고 있는 일반 버튼
-           * latch=true  : 한 번 탭하면 지정 키들을 계속 누른 상태(ON), 다시 탭하면 뗌(OFF) — "원키(넘버락)"
-           */
-          @SuppressLint("ViewConstructor", "AppCompatCustomView")
-          class KeyButton(
-              ctx: Context,
-              private val title: String,
-              private val keys: IntArray,
-              private val latch: Boolean,
-              sizePx: Int
-          ) : TextView(ctx) {
-
-              var isOn = false
-                  private set
-              private val corner = sizePx * 0.28f
-
-              init {
-                  gravity = Gravity.CENTER
-                  setTextColor(Color.WHITE)
-                  setTextSize(TypedValue.COMPLEX_UNIT_PX, sizePx * 0.17f)
-                  setLineSpacing(0f, 0.95f)
-                  paint.isFakeBoldText = true
-                  updateLook(false)
-              }
-
-              private fun updateLook(active: Boolean) {
-                  background = GradientDrawable().apply {
-                      cornerRadius = corner
-                      setColor(if (active) 0xCC3D7BFF.toInt() else 0x99202020.toInt())
-                      setStroke(3, if (latch && isOn) 0xFFFFD54F.toInt() else 0xAAFFFFFF.toInt())
-                  }
-                  text = if (latch) "$title\n${if (isOn) "ON" else "OFF"}"
-                  else "$title\n${KeyList.join(keys)}"
-              }
-
-              @SuppressLint("ClickableViewAccessibility")
-              override fun onTouchEvent(e: MotionEvent): Boolean {
-                  when (e.actionMasked) {
-                      MotionEvent.ACTION_DOWN -> {
-                          if (KeyInjector.haptic) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                          if (latch) setLatched(!isOn)
-                          else { keys.forEach { KeyInjector.press(it) }; updateLook(true) }
-                      }
-                      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (!latch) {
-                          keys.forEach { KeyInjector.release(it) }; updateLook(false)
-                      }
-                  }
-                  return true
-              }
-
-              fun setLatched(on: Boolean) {
-                  if (on == isOn) return
-                  isOn = on
-                  if (on) keys.forEach { KeyInjector.press(it) } else keys.forEach { KeyInjector.release(it) }
-                  updateLook(on)
-              }
-          }
-          __EOF__
           mkdir -p "$(dirname 'app/src/main/java/com/gamekeys/overlay/KeyInjector.kt')"
           cat > 'app/src/main/java/com/gamekeys/overlay/KeyInjector.kt' <<'__EOF__'
           package com.gamekeys.overlay
@@ -798,9 +725,7 @@ jobs:
               private lateinit var modeBtn: Button
               private lateinit var dirBtn: Button
               private lateinit var latchBtn: Button
-              private lateinit var pickupBtn: Button
-              private lateinit var tabBtn: Button
-              private lateinit var spaceBtn: Button
+              private val mainBtns = ArrayList<Button>()
               private lateinit var hapticBtn: Button
               private val miniBtns = ArrayList<Button>()
 
@@ -852,19 +777,19 @@ jobs:
                   }
                   dirBtn = button("") { pickDirectionKeys() }
 
-                  section("3. 버튼 키 지정")
+                  section("3. 메인 버튼 (큰 버튼 4개)")
+                  text("자주 쓰는 기능을 큰 버튼에 두세요. 눌러서 설정하거나, 아래 '자리 바꾸기'로 미니 버튼과 맞바꿀 수 있습니다.")
+                  for (i in 0 until Prefs.MAIN_COUNT) mainBtns += button("") { editSlot(i) }
                   latchBtn = button("") {
                       pickMulti("원키를 켰을 때 계속 누르고 있을 키 (여러 개 선택)", prefs.latchKeys) {
                           prefs.latchKeys = it; refresh(); restartIfRunning()
                       }
                   }
-                  pickupBtn = button("") { pickOne("줍기 버튼 키") { prefs.pickupKey = it; refresh(); restartIfRunning() } }
-                  tabBtn = button("") { pickOne("탭 버튼 키") { prefs.tabKey = it; refresh(); restartIfRunning() } }
-                  spaceBtn = button("") { pickOne("스페이스 버튼 키") { prefs.spaceKey = it; refresh(); restartIfRunning() } }
+                  button("⇄ 자리 바꾸기 (메인 ↔ 미니)") { swapSlots() }
 
                   section("4. 미니 버튼 (10개)")
                   text("게임 화면의 ★ 미니 버튼으로 필요할 때만 꺼내 씁니다. 눌러서 각 버튼을 설정하세요.")
-                  for (i in 0 until 10) miniBtns += button("") { editMini(i) }
+                  for (i in 0 until 10) miniBtns += button("") { editSlot(Prefs.MAIN_COUNT + i) }
 
                   section("5. 모양")
                   slider("크기", 60, 160, (prefs.scale * 100).toInt()) { prefs.scale = it / 100f }
@@ -886,6 +811,7 @@ jobs:
                           "• '—' 버튼으로 창을 접고 '□'로 다시 펼칩니다.\n" +
                           "• 왼쪽 위 '🎮 게임' 버튼을 누르면 '⌨ 키보드' 모드가 되어 조작 버튼이 숨고, 채팅칸을 누르면 한글/영문 자판이 나옵니다. 자판의 '🎮게임' 키나 같은 버튼으로 게임 모드로 돌아옵니다.\n" +
                           "• '★ 미니'로 미니 버튼 10개를 보이거나 숨깁니다.\n" +
+                          "• 메인 버튼 4개와 미니 버튼 10개는 모두 같은 방식으로 설정할 수 있고, '⇄ 자리 바꾸기'로 서로 맞바꿀 수 있습니다.\n" +
                           "• 미니 버튼의 '글자 입력'은 채팅을 열고(앞 Enter) 글자를 넣고 보내기(뒤 Enter)까지 한 번에 합니다.\n" +
                           "• 오버레이를 끄면 이 키보드는 일반 한글 자판으로 동작합니다.\n" +
                           "• 원키는 한 번 누르면 지정한 키들을 계속 누른 상태(ON), 다시 누르면 뗍니다(OFF).\n" +
@@ -906,11 +832,9 @@ jobs:
                   val d = prefs.dirKeys
                   dirBtn.text = "방향에 보낼 키: ↑${KeyList.label(d[0])} ↓${KeyList.label(d[1])} ←${KeyList.label(d[2])} →${KeyList.label(d[3])}"
                   latchBtn.text = "원키(넘버락) 유지 키: ${KeyList.join(prefs.latchKeys)}"
-                  pickupBtn.text = "줍기 키: ${KeyList.label(prefs.pickupKey)}"
-                  tabBtn.text = "탭 버튼 키: ${KeyList.label(prefs.tabKey)}"
-                  spaceBtn.text = "스페이스 버튼 키: ${KeyList.label(prefs.spaceKey)}"
+                  for (i in mainBtns.indices) mainBtns[i].text = "메인 ${i + 1} [${prefs.main(i).display()}]: ${prefs.main(i).describe()}"
                   hapticBtn.text = "버튼 진동: ${if (prefs.haptic) "켜짐" else "꺼짐"}  (눌러서 전환)"
-                  for (i in miniBtns.indices) miniBtns[i].text = "미니 ${i + 1}: ${prefs.mini(i).describe()}"
+                  for (i in miniBtns.indices) miniBtns[i].text = "미니 ${i + 1} [${prefs.mini(i).display()}]: ${prefs.mini(i).describe()}"
                   startBtn.text = if (OverlayService.running) "■ 오버레이 끄기" else "▶ 오버레이 켜기"
               }
 
@@ -951,9 +875,26 @@ jobs:
                   prefs.dirKeys = keys; refresh(); restartIfRunning()
               }
 
-              /** 미니 버튼 설정 창 */
-              private fun editMini(i: Int) {
-                  val cur = prefs.mini(i)
+              /** 두 칸을 골라 서로 맞바꾸기 */
+              private fun swapSlots() {
+                  val names = Array(Prefs.SLOT_COUNT) { "${Prefs.slotName(it)}  [${prefs.slot(it).display()}]" }
+                  AlertDialog.Builder(this).setTitle("어느 버튼을 옮길까요?")
+                      .setItems(names) { _, a ->
+                          val others = (0 until Prefs.SLOT_COUNT).filter { it != a }
+                          AlertDialog.Builder(this).setTitle("${Prefs.slotName(a)}와 바꿀 자리")
+                              .setItems(others.map { names[it] }.toTypedArray()) { _, j ->
+                                  prefs.swap(a, others[j])
+                                  refresh(); restartIfRunning()
+                                  Toast.makeText(this, "자리를 바꿨습니다", Toast.LENGTH_SHORT).show()
+                              }
+                              .setNegativeButton("취소", null).show()
+                      }
+                      .setNegativeButton("취소", null).show()
+              }
+
+              /** 메인/미니 버튼 한 칸 설정 창 (n: 0~3 메인, 4~13 미니) */
+              private fun editSlot(n: Int) {
+                  val cur = prefs.slot(n)
                   var key = if (cur.type == MiniAction.KEY) cur.key else KeyEvent.KEYCODE_1
                   val pad = dp(18)
                   val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, dp(8), pad, 0) }
@@ -967,14 +908,15 @@ jobs:
                   val group = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
                   val rKey = RadioButton(this).apply { text = "키 누르기"; id = View.generateViewId() }
                   val rText = RadioButton(this).apply { text = "글자 입력"; id = View.generateViewId() }
+                  val rLatch = RadioButton(this).apply { text = "원키"; id = View.generateViewId() }
                   val rNone = RadioButton(this).apply { text = "비움"; id = View.generateViewId() }
-                  group.addView(rKey); group.addView(rText); group.addView(rNone)
+                  group.addView(rKey); group.addView(rText); group.addView(rLatch); group.addView(rNone)
                   box.addView(group)
 
                   // 키 설정
                   val keyBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                   val keyBtn = Button(this).apply { isAllCaps = false; text = "키: ${KeyList.label(key)}" }
-                  keyBtn.setOnClickListener { pickOne("미니 ${i + 1} 키") { key = it; keyBtn.text = "키: ${KeyList.label(it)}" } }
+                  keyBtn.setOnClickListener { pickOne("${Prefs.slotName(n)} 키") { key = it; keyBtn.text = "키: ${KeyList.label(it)}" } }
                   val cCtrl = CheckBox(this).apply { text = "Ctrl 누른 상태로"; isChecked = (cur.mods and MiniAction.CTRL) != 0 }
                   val cShift = CheckBox(this).apply { text = "Shift 누른 상태로"; isChecked = (cur.mods and MiniAction.SHIFT) != 0 }
                   val cAlt = CheckBox(this).apply { text = "Alt 누른 상태로"; isChecked = (cur.mods and MiniAction.ALT) != 0 }
@@ -993,23 +935,32 @@ jobs:
                       keyBox.visibility = if (rKey.isChecked) View.VISIBLE else View.GONE
                       textBox.visibility = if (rText.isChecked) View.VISIBLE else View.GONE
                   }
-                  group.setOnCheckedChangeListener { _, _ -> sync() }
-                  group.check(when (cur.type) { MiniAction.KEY -> rKey.id; MiniAction.TEXT -> rText.id; else -> rNone.id })
-                  sync()
+                  val latchNote = TextView(this).apply {
+                      text = "원키: 누르면 '원키(넘버락) 유지 키'로 지정한 키들을 계속 누른 상태(ON)로, 다시 누르면 뗌(OFF)"
+                      setPadding(0, dp(6), 0, 0)
+                  }
+                  box.addView(latchNote)
+                  fun syncAll() { sync(); latchNote.visibility = if (rLatch.isChecked) View.VISIBLE else View.GONE }
+                  group.setOnCheckedChangeListener { _, _ -> syncAll() }
+                  group.check(when (cur.type) {
+                      MiniAction.KEY -> rKey.id; MiniAction.TEXT -> rText.id; MiniAction.LATCH -> rLatch.id; else -> rNone.id
+                  })
+                  syncAll()
 
-                  AlertDialog.Builder(this).setTitle("미니 버튼 ${i + 1}")
+                  AlertDialog.Builder(this).setTitle(Prefs.slotName(n))
                       .setView(ScrollView(this).apply { addView(box) })
                       .setPositiveButton("저장") { _, _ ->
                           val type = when {
                               rKey.isChecked -> MiniAction.KEY
                               rText.isChecked && body.text.isNotEmpty() -> MiniAction.TEXT
+                              rLatch.isChecked -> MiniAction.LATCH
                               else -> MiniAction.NONE
                           }
                           var mods = 0
                           if (cCtrl.isChecked) mods = mods or MiniAction.CTRL
                           if (cShift.isChecked) mods = mods or MiniAction.SHIFT
                           if (cAlt.isChecked) mods = mods or MiniAction.ALT
-                          prefs.setMini(i, MiniAction(
+                          prefs.setSlot(n, MiniAction(
                               name.text.toString().trim(), type, key, mods,
                               body.text.toString(), cPre.isChecked, cPost.isChecked
                           ))
@@ -1107,6 +1058,8 @@ jobs:
                   const val KEY = 0
                   const val TEXT = 1
                   const val NONE = 2
+                  /** 원키(넘버락): 탭하면 '유지 키'들을 계속 누른 상태로 켜고/끔 */
+                  const val LATCH = 3
 
                   const val CTRL = 1
                   const val SHIFT = 2
@@ -1136,6 +1089,7 @@ jobs:
                       p.append(KeyList.label(key)).toString()
                   }
                   type == TEXT -> text.take(4)
+                  type == LATCH -> "원키"
                   else -> "·"
               }
 
@@ -1148,6 +1102,7 @@ jobs:
                       if ((mods and ALT) != 0) p.append("Alt+")
                       "키 ${p}${KeyList.label(key)}"
                   }
+                  LATCH -> "원키(넘버락) — 유지 키 사용"
                   TEXT -> "글자 \"${text.take(12)}${if (text.length > 12) "…" else ""}\"" +
                       (if (preEnter) " ·앞Enter" else "") + (if (postEnter) " ·뒤Enter" else "")
                   else -> "(비어 있음)"
@@ -1168,20 +1123,32 @@ jobs:
           import android.view.MotionEvent
           import android.widget.TextView
 
-          /** 미니 버튼: 키(+Ctrl/Shift/Alt) 또는 미리 등록한 글자 입력 */
+          /**
+           * 메인/미니 버튼 공용.
+           * KEY   : 누르는 동안 키(+Ctrl/Shift/Alt)를 누름
+           * TEXT  : 미리 등록한 글자 입력
+           * LATCH : 원키(넘버락) — 탭하면 유지 키들을 계속 누른 상태로 켜고/끔
+           */
           @SuppressLint("ViewConstructor", "AppCompatCustomView")
-          class MiniButton(ctx: Context, private val action: MiniAction, sizePx: Int) : TextView(ctx) {
+          class MiniButton(
+              ctx: Context,
+              private val action: MiniAction,
+              sizePx: Int,
+              private val latchKeys: IntArray = intArrayOf()
+          ) : TextView(ctx) {
 
               private val corner = sizePx * 0.25f
               private var held = false
+              var isOn = false
+                  private set
 
               init {
                   gravity = Gravity.CENTER
                   setTextColor(if (action.isEmpty) 0x88FFFFFF.toInt() else Color.WHITE)
                   val label = action.display()
-                  setTextSize(TypedValue.COMPLEX_UNIT_PX, sizePx * if (label.length <= 2) 0.34f else 0.22f)
+                  setTextSize(TypedValue.COMPLEX_UNIT_PX, sizePx * if (label.length <= 2) 0.30f else 0.20f)
+                  paint.isFakeBoldText = true
                   maxLines = 2
-                  text = label
                   look(false)
               }
 
@@ -1195,8 +1162,18 @@ jobs:
                               else -> 0x99202020.toInt()
                           }
                       )
-                      setStroke(2, 0x88FFFFFF.toInt())
+                      setStroke(3, if (isOn) 0xFFFFD54F.toInt() else 0x88FFFFFF.toInt())
                   }
+                  text = if (action.type == MiniAction.LATCH) "${action.display()}\n${if (isOn) "ON" else "OFF"}"
+                  else action.display()
+              }
+
+              /** 원키 켜기/끄기 (모드 전환·종료 때 강제로 끄는 데도 사용) */
+              fun setLatched(on: Boolean) {
+                  if (action.type != MiniAction.LATCH || on == isOn) return
+                  isOn = on
+                  if (on) latchKeys.forEach { KeyInjector.press(it) } else latchKeys.forEach { KeyInjector.release(it) }
+                  look(on)
               }
 
               @SuppressLint("ClickableViewAccessibility")
@@ -1205,18 +1182,23 @@ jobs:
                   when (e.actionMasked) {
                       MotionEvent.ACTION_DOWN -> {
                           if (KeyInjector.haptic) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                          look(true)
-                          if (action.type == MiniAction.KEY) {
-                              // 수정키를 먼저 누르고, 키는 손을 뗄 때까지 누르고 있음
-                              action.modKeys().forEach { KeyInjector.press(it) }
-                              KeyInjector.press(action.key)
-                              held = true
-                          } else {
-                              KeyInjector.typeText(action.text, action.preEnter, action.postEnter)
+                          when (action.type) {
+                              MiniAction.LATCH -> setLatched(!isOn)
+                              MiniAction.KEY -> {
+                                  look(true)
+                                  // 수정키를 먼저 누르고, 키는 손을 뗄 때까지 누르고 있음
+                                  action.modKeys().forEach { KeyInjector.press(it) }
+                                  KeyInjector.press(action.key)
+                                  held = true
+                              }
+                              MiniAction.TEXT -> {
+                                  look(true)
+                                  KeyInjector.typeText(action.text, action.preEnter, action.postEnter)
+                              }
                           }
                       }
                       MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                          look(false)
+                          if (action.type != MiniAction.LATCH) look(false)
                           if (held) {
                               KeyInjector.release(action.key)
                               action.modKeys().reversed().forEach { KeyInjector.release(it) }
@@ -1294,7 +1276,7 @@ jobs:
               private lateinit var prefs: Prefs
               private lateinit var dirKeys: IntArray
               private lateinit var dirView: DirectionView
-              private var latchButton: KeyButton? = null
+              private val allButtons = mutableListOf<MiniButton>()
               private val windows = mutableListOf<View>()
               private var dirMask = 0
               private var dirRoot: View? = null
@@ -1342,7 +1324,7 @@ jobs:
                   Mode.unlisten(modeListener)
                   // 오버레이가 꺼지면 자판으로 타이핑할 수 있도록 키보드 모드로 둔다
                   Mode.set(false)
-                  latchButton?.setLatched(false)
+                  allButtons.forEach { it.setLatched(false) }
                   setDirection(0)
                   KeyInjector.releaseAll()
                   windows.forEach { runCatching { wm.removeView(it) } }
@@ -1379,14 +1361,9 @@ jobs:
                   val gap = dp(6f)
                   val grid = GridLayout(this).apply { columnCount = 2; rowCount = 2 }
 
-                  val latch = KeyButton(this, "원키", prefs.latchKeys, true, s)
-                  latchButton = latch
-                  val buttons = listOf(
-                      latch,
-                      KeyButton(this, "탭", intArrayOf(prefs.tabKey), false, s),
-                      KeyButton(this, "줍기", intArrayOf(prefs.pickupKey), false, s),
-                      KeyButton(this, "스페이스", intArrayOf(prefs.spaceKey), false, s)
-                  )
+                  val latchKeys = prefs.latchKeys
+                  val buttons = (0 until Prefs.MAIN_COUNT).map { MiniButton(this, prefs.main(it), s, latchKeys) }
+                  allButtons += buttons
                   for (b in buttons) {
                       grid.addView(b, GridLayout.LayoutParams().apply {
                           width = s; height = s; setMargins(gap, gap, gap, gap)
@@ -1401,7 +1378,9 @@ jobs:
                   val gap = dp(3f)
                   val grid = GridLayout(this).apply { columnCount = 5; rowCount = 2 }
                   for (i in 0 until 10) {
-                      grid.addView(MiniButton(this, prefs.mini(i), s), GridLayout.LayoutParams().apply {
+                      val b = MiniButton(this, prefs.mini(i), s, prefs.latchKeys)
+                      allButtons += b
+                      grid.addView(b, GridLayout.LayoutParams().apply {
                           width = s; height = s; setMargins(gap, gap, gap, gap)
                       })
                   }
@@ -1446,7 +1425,7 @@ jobs:
               /** 키보드 모드에서는 조작 버튼을 숨기고, 눌려 있던 키를 모두 뗀다 */
               private fun applyMode(game: Boolean) {
                   if (!game) {
-                      latchButton?.setLatched(false)
+                      allButtons.forEach { it.setLatched(false) }
                       dirView.reset()
                       KeyInjector.releaseAll()
                   }
@@ -1670,6 +1649,32 @@ jobs:
                   get() = sp.getBoolean("haptic", true)
                   set(v) = sp.edit().putBoolean("haptic", v).apply()
 
+              /** 버튼 칸: 0~3 = 메인(큰 버튼), 4~13 = 미니 버튼 1~10 */
+              fun slot(n: Int): MiniAction = if (n < MAIN_COUNT) main(n) else mini(n - MAIN_COUNT)
+
+              fun setSlot(n: Int, a: MiniAction) = if (n < MAIN_COUNT) setMain(n, a) else setMini(n - MAIN_COUNT, a)
+
+              fun swap(a: Int, b: Int) {
+                  val x = slot(a)
+                  val y = slot(b)
+                  setSlot(a, y)
+                  setSlot(b, x)
+              }
+
+              /** 메인 버튼 4개. 처음에는 원키 / 탭 / 줍기 / 스페이스 (예전 설정값을 이어받음) */
+              fun main(i: Int): MiniAction {
+                  val p = "main${i}_"
+                  if (sp.contains(p + "type")) return read(p)
+                  return when (i) {
+                      0 -> MiniAction("원키", MiniAction.LATCH, 0, 0, "", false, false)
+                      1 -> MiniAction("탭", MiniAction.KEY, tabKey, 0, "", false, false)
+                      2 -> MiniAction("줍기", MiniAction.KEY, pickupKey, 0, "", false, false)
+                      else -> MiniAction("스페이스", MiniAction.KEY, spaceKey, 0, "", false, false)
+                  }
+              }
+
+              fun setMain(i: Int, a: MiniAction) = write("main${i}_", a)
+
               /** 미니 버튼 (0~9). 처음에는 숫자키 1~0 이 들어 있다 */
               fun mini(i: Int): MiniAction {
                   val p = "mini${i}_"
@@ -1677,6 +1682,12 @@ jobs:
                       val digit = if (i == 9) KeyEvent.KEYCODE_0 else KeyEvent.KEYCODE_1 + i
                       return MiniAction("", MiniAction.KEY, digit, 0, "", false, false)
                   }
+                  return read(p)
+              }
+
+              fun setMini(i: Int, a: MiniAction) = write("mini${i}_", a)
+
+              private fun read(p: String): MiniAction {
                   return MiniAction(
                       sp.getString(p + "label", "") ?: "",
                       sp.getInt(p + "type", MiniAction.NONE),
@@ -1688,8 +1699,7 @@ jobs:
                   )
               }
 
-              fun setMini(i: Int, a: MiniAction) {
-                  val p = "mini${i}_"
+              private fun write(p: String, a: MiniAction) {
                   sp.edit().putString(p + "label", a.label).putInt(p + "type", a.type)
                       .putInt(p + "key", a.key).putInt(p + "mods", a.mods)
                       .putString(p + "text", a.text).putBoolean(p + "pre", a.preEnter)
@@ -1716,6 +1726,11 @@ jobs:
                   sp.edit().putString(key, v.joinToString(",")).apply()
 
               companion object {
+                  const val MAIN_COUNT = 4
+                  const val SLOT_COUNT = 14
+
+                  fun slotName(n: Int) = if (n < MAIN_COUNT) "메인 ${n + 1}" else "미니 ${n - MAIN_COUNT + 1}"
+
                   val ARROWS = intArrayOf(
                       KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
                       KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT
